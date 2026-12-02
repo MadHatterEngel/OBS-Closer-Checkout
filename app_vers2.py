@@ -9,7 +9,7 @@ from config import supabase, fetch_station_tasks
 from ai_validator import validate_bulk_photos_with_ai
 from storage_utils import fetch_reference_map, fetch_reference_urls, upload_photos, photo_hash, normalize_image_bytes
 from ui_styling import apply_custom_css, apply_mobile_tweaks
-from components import bulk_uploader
+from components import bulk_uploader, clear_uploader_buffer
 
 apply_custom_css()
 apply_mobile_tweaks()
@@ -271,8 +271,9 @@ if st.session_state.verification_results is None:
         st.info("👆 Enter your name above to unlock photo upload.")
     else:
         # Custom bulk uploader component (client-side compression for Android)
+        main_uploader_key = f"bulk_uploader_comp_{st.session_state.uploader_nonce}"
         compressed_base64_list = bulk_uploader(
-            key=f"bulk_uploader_comp_{st.session_state.uploader_nonce}",
+            key=main_uploader_key,
             show_camera=False,
             gallery_label="📁 Select Station Photos",
         )
@@ -284,6 +285,7 @@ if st.session_state.verification_results is None:
                 decode_photos(compressed_base64_list, "⚠️ One photo failed to process. Skipping..."),
             )
             # Remount the component so it starts empty and can't re-emit this batch
+            clear_uploader_buffer(main_uploader_key)
             st.session_state.uploader_nonce += 1
             st.session_state.last_uploader_val = None
             st.rerun()
@@ -442,8 +444,9 @@ else:
         else:
             st.info("Snap a retake photo directly with your camera or pick from your gallery. AI will match each retake automatically.")
 
+        retake_uploader_key = f"retake_bulk_uploader_{st.session_state.retake_uploader_nonce}"
         retake_compressed_b64 = bulk_uploader(
-            key=f"retake_bulk_uploader_{st.session_state.retake_uploader_nonce}",
+            key=retake_uploader_key,
             show_camera=True,
             camera_label="📷 Snap Retake Now",
             gallery_label="📁 Pick Retakes from Gallery",
@@ -456,6 +459,7 @@ else:
                 decode_photos(retake_compressed_b64, "⚠️ One retake photo failed to process. Skipping..."),
             )
             # Remount the component so it starts empty and can't re-emit this batch
+            clear_uploader_buffer(retake_uploader_key)
             st.session_state.retake_uploader_nonce += 1
             st.session_state.last_retake_uploader_val = None
             st.rerun()

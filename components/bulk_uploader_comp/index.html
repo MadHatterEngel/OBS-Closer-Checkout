@@ -124,6 +124,30 @@
     let isProcessing = false;
     let maxFiles = 25;
 
+    // Chunked transfer state (keeps every Streamlit WebSocket message <= ~800 KB)
+    const CHUNK_CHAR_LIMIT = 800_000;
+    const ACK_TIMEOUT_MS = 45_000;
+    let activeBatchId = null;
+    let pendingChunks = [];
+    let lastSentSeq = -1;
+    let totalPhotosInBatch = 0;
+    let ackTimer = null;
+
+    function clearAckTimer() {
+        if (ackTimer !== null) {
+            clearTimeout(ackTimer);
+            ackTimer = null;
+        }
+    }
+
+    function resetTransferState() {
+        clearAckTimer();
+        activeBatchId = null;
+        pendingChunks = [];
+        lastSentSeq = -1;
+        totalPhotosInBatch = 0;
+    }
+
     function sendHeight() {
         const h = Math.max(document.body.scrollHeight + 16, 68);
         sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: h});
@@ -144,12 +168,119 @@
         sendHeight();
     }
 
+    function buildChunks(dataUrls, batchId) {
+        // Pack complete small photos together up to CHUNK_CHAR_LIMIT; slice any single photo
+        // larger than CHUNK_CHAR_LIMIT (e.g. raw HEIC fallback) into <= CHUNK_CHAR_LIMIT parts.
+        const chunks = [];
+        let currentItems = [];
+        let currentChars = 0;
+
+        function flush() {
+            if (currentItems.length > 0) {
+                chunks.push({
+                    protocol: "chunked_v1",
+                    batch_id: batchId,
+                    seq: chunks.length,
+                    total_photos: dataUrls.length,
+                    items: currentItems,
+                    done: false,
+                });
+                currentItems = [];
+                currentChars = 0;
+            }
+        }
+
+        for (let pIdx = 0; pIdx < dataUrls.length; pIdx++) {
+            const dataUrl = dataUrls[pIdx];
+            if (dataUrl.length <= CHUNK_CHAR_LIMIT) {
+                if (currentChars + dataUrl.length > CHUNK_CHAR_LIMIT && currentItems.length > 0) {
+                    flush();
+                }
+                currentItems.push({
+                    photo_index: pIdx,
+                    part_index: 0,
+                    total_parts: 1,
+                    data: dataUrl,
+                });
+                currentChars += dataUrl.length;
+            } else {
+                flush();
+                const totalParts = Math.ceil(dataUrl.length / CHUNK_CHAR_LIMIT);
+                for (let partIdx = 0; partIdx < totalParts; partIdx++) {
+                    const start = partIdx * CHUNK_CHAR_LIMIT;
+                    const slice = dataUrl.slice(start, start + CHUNK_CHAR_LIMIT);
+                    chunks.push({
+                        protocol: "chunked_v1",
+                        batch_id: batchId,
+                        seq: chunks.length,
+                        total_photos: dataUrls.length,
+                        items: [{
+                            photo_index: pIdx,
+                            part_index: partIdx,
+                            total_parts: totalParts,
+                            data: slice,
+                        }],
+                        done: false,
+                    });
+                }
+            }
+        }
+        flush();
+
+        if (chunks.length > 0) {
+            chunks[chunks.length - 1].done = true;
+        }
+        return chunks;
+    }
+
+    function sendNextChunk() {
+        const nextSeq = lastSentSeq + 1;
+        if (!activeBatchId || nextSeq >= pendingChunks.length) {
+            return;
+        }
+
+        const chunk = pendingChunks[nextSeq];
+        lastSentSeq = nextSeq;
+
+        const totalChunks = pendingChunks.length;
+        const pct = Math.round(((nextSeq + 1) / totalChunks) * 100);
+        if (chunk.done) {
+            updateProgress(
+                totalChunks,
+                totalChunks,
+                `Finishing upload (${totalPhotosInBatch} photo${totalPhotosInBatch === 1 ? '' : 's'})...`
+            );
+        } else {
+            updateProgress(
+                nextSeq + 1,
+                totalChunks,
+                `Uploading ${totalPhotosInBatch} photo${totalPhotosInBatch === 1 ? '' : 's'} (${pct}%)...`
+            );
+        }
+
+        clearAckTimer();
+        ackTimer = setTimeout(() => {
+            resetTransferState();
+            progressWrap.style.display = 'none';
+            statusDiv.classList.add('error');
+            statusDiv.innerText = "Upload timed out on slow connection. Please try again (or select fewer photos at a time).";
+            setBusy(false);
+            sendHeight();
+        }, ACK_TIMEOUT_MS);
+
+        sendMessageToStreamlitClient("streamlit:setComponentValue", {
+            value: chunk,
+            dataType: "json",
+        });
+    }
+
     async function handleFiles(inputEl) {
         if (isProcessing) return;
         const files = inputEl.files;
         if (!files || files.length === 0) return;
 
         setBusy(true);
+        resetTransferState();
 
         // Cap batch size so selecting an entire camera roll won't crash mobile Chrome.
         const totalSelected = files.length;
@@ -160,9 +291,8 @@
 
         // CRITICAL FOR ANDROID CHROME:
         // 1) Snapshot File references AND create ObjectURLs synchronously before any awaits.
-        // 2) Do NOT clear inputEl.value until AFTER all photos finish compressing — clearing
-        //    a file input early on Android Chrome revokes its underlying content:// handles
-        //    and causes every image decode to fail.
+        // 2) Do NOT clear inputEl.value until AFTER all photos finish reading — clearing
+        //    a file input early on Android Chrome revokes its underlying content:// handles.
         const fileEntries = [];
         for (let i = 0; i < count; i++) {
             const file = files[i];
@@ -180,7 +310,7 @@
 
             for (let i = 0; i < fileEntries.length; i++) {
                 const { file, objectUrl } = fileEntries[i];
-                updateProgress(i, count, `Compressing photo ${i + 1} of ${count}${trimmedNotice}...`);
+                updateProgress(i, count, `Reading photo ${i + 1} of ${count}${trimmedNotice}...`);
 
                 try {
                     const base64Data = await compressImage(file, objectUrl);
@@ -195,7 +325,7 @@
                     URL.revokeObjectURL(objectUrl);
                 }
 
-                updateProgress(i + 1, count, `Compressed ${i + 1} of ${count}${trimmedNotice}...`);
+                updateProgress(i + 1, count, `Prepared ${i + 1} of ${count}${trimmedNotice}...`);
             }
         } finally {
             // Safe to clear now that all files have been read; allows re-picking the same file on retry.
@@ -216,14 +346,13 @@
             return;
         }
 
-        updateProgress(
-            count,
-            count,
-            `Ready! Sending ${compressedImages.length} photo${compressedImages.length === 1 ? '' : 's'}...`
-        );
+        // Split into <= 800 KB chunks and send one-by-one with ack_seq handshake.
+        activeBatchId = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        totalPhotosInBatch = compressedImages.length;
+        pendingChunks = buildChunks(compressedImages, activeBatchId);
+        lastSentSeq = -1;
 
-        // Send array of base64 strings back to python (component will remount fresh via nonce)
-        sendMessageToStreamlitClient("streamlit:setComponentValue", {value: compressedImages});
+        sendNextChunk();
     }
 
     fileInput.addEventListener('change', () => handleFiles(fileInput));
@@ -367,6 +496,27 @@
             } else {
                 cameraBtn.classList.add('hidden');
                 galleryBtn.classList.remove('secondary');
+            }
+
+            // Advance chunked upload when Python acknowledges the last sent chunk.
+            if (activeBatchId && args.ack_batch === activeBatchId && args.ack_seq === lastSentSeq) {
+                clearAckTimer();
+                // Free the acknowledged chunk's payload from browser memory immediately.
+                if (lastSentSeq >= 0 && lastSentSeq < pendingChunks.length) {
+                    pendingChunks[lastSentSeq] = null;
+                }
+                if (lastSentSeq + 1 < pendingChunks.length) {
+                    sendNextChunk();
+                } else {
+                    const uploadedCount = totalPhotosInBatch;
+                    resetTransferState();
+                    updateProgress(
+                        1,
+                        1,
+                        `Uploaded ${uploadedCount} photo${uploadedCount === 1 ? '' : 's'}!`
+                    );
+                    setBusy(false);
+                }
             }
 
             sendHeight();

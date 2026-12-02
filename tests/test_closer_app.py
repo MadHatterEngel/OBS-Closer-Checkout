@@ -70,6 +70,7 @@ def env(monkeypatch):
         return None
 
     components.bulk_uploader = fake_bulk_uploader
+    components.clear_uploader_buffer = lambda key=None: None
     monkeypatch.setitem(sys.modules, "components", components)
 
     import ai_validator
