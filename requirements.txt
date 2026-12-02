@@ -1,8 +1,13 @@
-streamlit>=1.33.0
-pandas
-Pillow
-plotly
-supabase
-google-genai
-requests
-pytz
+# Versions pinned to the set that is currently deployed on Streamlit Community Cloud
+# (Python 3.14). Bump deliberately, not accidentally.
+streamlit==1.68.0
+pandas==3.1.2
+Pillow==13.0.0
+supabase==2.34.1
+google-genai==3.6.1
+pydantic==2.14.4
+requests==2.34.2
+pytz==2026.6
+# pyarrow 26.0.x has a known segfault (apache/arrow#50471); Streamlit Cloud downgrades it
+# on every boot, so pin the safe version up front.
+pyarrow==24.0.0

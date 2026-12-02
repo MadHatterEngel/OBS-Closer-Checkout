@@ -2,16 +2,51 @@ import streamlit as st
 st.set_page_config(page_title="Manager Command Center", page_icon="👁️", layout="wide")
 
 import pandas as pd
-import io
 import base64
-import uuid
+import json
 from datetime import datetime, timedelta
 import pytz
-from PIL import Image
 from config import supabase, fetch_station_tasks
 from ui_styling import apply_custom_css
 from ai_validator import validate_photo_with_ai
+from storage_utils import parse_photo_urls, download_images, upload_photos, clear_reference_cache, photo_hash
 
+LOG_PAGE_SIZE = 200
+DATA_CACHE_TTL_SECONDS = 30
+
+
+@st.cache_data(ttl=DATA_CACHE_TTL_SECONDS, show_spinner=False)
+def fetch_ai_references():
+    """All AI reference rows keyed by task_key (URLs only, so this is small)."""
+    response = supabase.table('ai_references').select('task_key, photo_data, strictness').execute()
+    return {row['task_key']: row for row in response.data}
+
+
+@st.cache_data(ttl=DATA_CACHE_TTL_SECONDS, show_spinner=False)
+def fetch_logs(date_filter, limit):
+    """
+    Most recent `limit` log rows for the chosen date range (newest first).
+    Raises on database errors; the caller shows the message.
+    """
+    eastern = pytz.timezone('US/Eastern')
+    now_eastern = datetime.now(eastern)
+
+    query = supabase.table('closing_logs').select('id, timestamp, employee_name, station, image_url, status')
+
+    # Timestamps are saved as strings like "2023-10-15 14:30:00" in Eastern Time natively
+    if date_filter == "Today":
+        query = query.gte("timestamp", now_eastern.strftime("%Y-%m-%d 00:00:00"))
+    elif date_filter == "Yesterday":
+        yesterday = now_eastern - timedelta(days=1)
+        query = (
+            query.gte("timestamp", yesterday.strftime("%Y-%m-%d 00:00:00"))
+            .lte("timestamp", yesterday.strftime("%Y-%m-%d 23:59:59"))
+        )
+    elif date_filter == "Last 7 Days":
+        last_week = now_eastern - timedelta(days=7)
+        query = query.gte("timestamp", last_week.strftime("%Y-%m-%d 00:00:00"))
+
+    return query.order('id', desc=True).limit(limit).execute().data
 
 
 @st.dialog("Test AI Strictness")
@@ -19,7 +54,6 @@ def test_strictness_dialog(task_key, current_strictness, ref_data, task_details=
     st.write(f"Testing strictness for: **{task_key.split('_', 1)[1]}** (Strictness: {current_strictness}/10)")
 
     from components import bulk_uploader
-    import base64
 
     test_image_b64_list = bulk_uploader(key=f"modal_test_{task_key}")
 
@@ -29,7 +63,7 @@ def test_strictness_dialog(task_key, current_strictness, ref_data, task_details=
             try:
                 clean_b64 = b64.split(",")[1] if "," in b64 else b64
                 test_bytes_list.append(base64.b64decode(clean_b64))
-            except Exception as e:
+            except Exception:
                 pass
         if test_bytes_list:
             st.success(f"{len(test_bytes_list)} test photo(s) loaded!")
@@ -40,40 +74,22 @@ def test_strictness_dialog(task_key, current_strictness, ref_data, task_details=
         # Determine which baseline to use
         baseline_bytes_list = []
         if ref_data and ref_data.get('photo_data'):
-            img_val = ref_data['photo_data']
-            if img_val and str(img_val).strip() not in ['', 'None']:
-                import json
-                import requests
-
-                urls_to_fetch = []
-                if str(img_val).startswith("["):
-                    try:
-                        urls_to_fetch = json.loads(img_val)
-                    except:
-                        pass
-                elif str(img_val).startswith("http"):
-                    urls_to_fetch = [img_val]
-
-                for url in urls_to_fetch:
-                    try:
-                        resp = requests.get(url, timeout=10)
-                        if resp.status_code == 200:
-                            baseline_bytes_list.append(resp.content)
-                    except Exception:
-                        pass
+            baseline_bytes_list = download_images(parse_photo_urls(ref_data['photo_data']))
 
         if not baseline_bytes_list:
             st.warning("You must save at least one Reference image first before testing.")
         else:
             with st.spinner("Testing strictness..."):
-                from ai_validator import validate_photo_with_ai
                 ai_res = validate_photo_with_ai(baseline_bytes_list, test_bytes_list, current_strictness, task_key.split('_', 1)[1], task_details=task_details)
             if ai_res['status'] == 'PASS':
                 st.success(f"✅ PASSED: {ai_res['reason']}")
+            elif ai_res['status'] == 'ERROR':
+                st.warning(f"⚠️ COULD NOT VERIFY: {ai_res['reason']}")
             else:
                 st.error(f"❌ FAILED: {ai_res['reason']}")
                 if ai_res.get('feedback'):
                     st.warning(f"🔍 AI Feedback: {ai_res['feedback']}")
+
 
 apply_custom_css()
 
@@ -90,21 +106,8 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
     st.markdown("---")
 
     from components import bulk_uploader
-    import base64
-    import uuid
-    import json
 
-    existing_urls = []
-    if ref_data and ref_data.get('photo_data'):
-        img_val = ref_data['photo_data']
-        if img_val and str(img_val).strip() not in ['', 'None']:
-            if str(img_val).startswith("["):
-                try:
-                    existing_urls = json.loads(img_val)
-                except:
-                    pass
-            elif str(img_val).startswith("http"):
-                existing_urls = [img_val]
+    existing_urls = parse_photo_urls(ref_data.get('photo_data')) if ref_data else []
 
     # Initialize session state for urls if not present
     state_key = f"ref_urls_{task_key}"
@@ -116,14 +119,19 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
         cols = st.columns(len(st.session_state[state_key]) if len(st.session_state[state_key]) > 0 else 1)
         for idx, url in enumerate(st.session_state[state_key]):
             with cols[idx % len(cols)]:
-                st.image(url, use_container_width=True)
-                if st.button("❌ Remove", key=f"rm_ref_{task_key}_{idx}", use_container_width=True):
+                st.image(url, width="stretch")
+                if st.button("❌ Remove", key=f"rm_ref_{task_key}_{idx}", width="stretch"):
                     st.session_state[state_key].pop(idx)
                     st.rerun()
 
-    # Uploader for new reference
+    # Uploader for new reference. The nonce is bumped after a save so the component remounts
+    # empty (it would otherwise keep re-emitting photos that were already saved).
+    nonce_key = f"ref_nonce_{task_key}"
+    if nonce_key not in st.session_state:
+        st.session_state[nonce_key] = 0
+
     st.markdown("Upload New Reference Photos")
-    new_image_b64_list = bulk_uploader(key=f"up_{task_key}")
+    new_image_b64_list = bulk_uploader(key=f"up_{task_key}_{st.session_state[nonce_key]}")
 
     new_bytes_list = []
     if new_image_b64_list and len(new_image_b64_list) > 0:
@@ -131,7 +139,7 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
             try:
                 clean_b64 = b64.split(",")[1] if "," in b64 else b64
                 new_bytes_list.append(base64.b64decode(clean_b64))
-            except Exception as e:
+            except Exception:
                 st.error("Failed to process one or more reference photos.")
         if new_bytes_list:
             st.success(f"{len(new_bytes_list)} photo(s) staged for saving!")
@@ -144,7 +152,7 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
         key=f"slider_{task_key}"
     )
 
-    if st.button("Save AI Settings", type="primary", use_container_width=True):
+    if st.button("Save AI Settings", type="primary", width="stretch"):
         update_data = {"strictness": new_strictness}
 
         # Determine if we need to require an image
@@ -156,20 +164,9 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
 
         if new_bytes_list:
             try:
-                for img_bytes in new_bytes_list:
-                    # Upload to Supabase Storage
-                    file_name = f"ref_{uuid.uuid4()}.jpg"
-                    supabase.storage.from_('closing-photos').upload(
-                        file_name,
-                        img_bytes,
-                        {"content-type": "image/jpeg"}
-                    )
-                    # Get Public URL
-                    public_url = supabase.storage.from_('closing-photos').get_public_url(file_name)
-                    if not public_url or len(public_url.strip()) < 10:
-                        raise Exception("Failed to generate a valid public URL.")
-
-                    final_urls.append(public_url)
+                # Parallel, de-duplicated upload to Supabase Storage
+                url_by_hash = upload_photos(new_bytes_list, prefix="ref_")
+                final_urls.extend(url_by_hash[h] for h in dict.fromkeys(photo_hash(b) for b in new_bytes_list))
             except Exception as upload_err:
                 st.error(f"Failed to upload image to storage: {upload_err}")
                 return
@@ -187,9 +184,13 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
 
             st.success("Settings saved successfully!")
             st.session_state[state_key] = final_urls
+            st.session_state[nonce_key] += 1
+            fetch_ai_references.clear()
+            clear_reference_cache()
             st.rerun()
         except Exception as e:
             st.error(f"Failed to save settings: {e}")
+
 
 def check_password():
     def password_entered():
@@ -220,42 +221,31 @@ tab1, tab2, tab3 = st.tabs(["📋 Review Logs", "🤖 AI Verification Setup", "�
 
 with tab1:
     # Date Filter UI
-    col_filter, _ = st.columns([1, 3])
+    col_filter, col_refresh, _ = st.columns([1, 1, 2])
     with col_filter:
         date_filter = st.selectbox(
             "Filter Logs By Date",
             ["Today", "Yesterday", "Last 7 Days", "All Time"]
         )
+    with col_refresh:
+        st.markdown("<div style='height: 1.9rem'></div>", unsafe_allow_html=True)
+        if st.button("🔄 Refresh Logs", width="stretch"):
+            fetch_logs.clear()
+            st.rerun()
 
-    def fetch_logs(date_filter):
-        eastern = pytz.timezone('US/Eastern')
-        now_eastern = datetime.now(eastern)
+    # Pagination: start with one page of rows and let the manager load older ones on demand.
+    # Reset back to a single page whenever the date filter changes.
+    if st.session_state.get("log_filter_prev") != date_filter:
+        st.session_state.log_filter_prev = date_filter
+        st.session_state.log_limit = LOG_PAGE_SIZE
+    if "log_limit" not in st.session_state:
+        st.session_state.log_limit = LOG_PAGE_SIZE
 
-        try:
-            query = supabase.table('closing_logs').select('id, timestamp, employee_name, station, image_url, status')
-
-            # Since timestamps are saved as strings like "2023-10-15 14:30:00" in Eastern Time natively
-            if date_filter == "Today":
-                start_date = now_eastern.strftime("%Y-%m-%d 00:00:00")
-                query = query.gte("timestamp", start_date)
-            elif date_filter == "Yesterday":
-                yesterday = now_eastern - timedelta(days=1)
-                start_date = yesterday.strftime("%Y-%m-%d 00:00:00")
-                end_date = yesterday.strftime("%Y-%m-%d 23:59:59")
-                query = query.gte("timestamp", start_date).lte("timestamp", end_date)
-            elif date_filter == "Last 7 Days":
-                last_week = now_eastern - timedelta(days=7)
-                start_date = last_week.strftime("%Y-%m-%d 00:00:00")
-                query = query.gte("timestamp", start_date)
-
-            # Increased limit so a single multi-task checkout isn't cut off
-            response = query.order('id', desc=True).limit(250).execute()
-            return response.data
-        except Exception as e:
-            st.error(f"Database error: {str(e)}")
-            return []
-
-    logs = fetch_logs(date_filter)
+    try:
+        logs = fetch_logs(date_filter, st.session_state.log_limit)
+    except Exception as e:
+        st.error(f"Database error: {str(e)}")
+        logs = []
 
     # Group logs by checkout (timestamp, employee, base station)
     checkouts = {}
@@ -326,11 +316,11 @@ with tab1:
                 col_btn, _ = st.columns([1, 4])
                 with col_btn:
                     if is_viewing:
-                        if st.button("Hide Photos", key=f"hide_btn_{key}", use_container_width=True):
+                        if st.button("Hide Photos", key=f"hide_btn_{key}", width="stretch"):
                             st.session_state[checkout_view_key] = False
                             st.rerun()
                     else:
-                        if st.button("🖼️ View Photos", key=f"show_btn_{key}", use_container_width=True):
+                        if st.button("🖼️ View Photos", key=f"show_btn_{key}", width="stretch"):
                             st.session_state[checkout_view_key] = True
                             st.rerun()
 
@@ -341,37 +331,14 @@ with tab1:
 
                     grid_idx = 0
                     for task in tasks:
-                        # Fixed URL validation logic
-                        image_url = task.get('image_url')
-                        valid_url = (
-                            image_url is not None and
-                            isinstance(image_url, str) and
-                            image_url.strip() and
-                            image_url.strip() != "None" and
-                            len(image_url.strip()) > 10
-                        )
+                        urls_to_show = parse_photo_urls(task.get('image_url'))
 
-                        if valid_url:
+                        if urls_to_show:
                             col = cols[grid_idx % 3]
                             with col:
                                 st.markdown(f"**{task['task_name']}**")
-                                try:
-                                    import json
-                                    urls_to_show = []
-                                    if image_url.startswith("["):
-                                        try:
-                                            urls_to_show = json.loads(image_url)
-                                        except:
-                                            urls_to_show = []
-                                    else:
-                                        urls_to_show = [image_url]
-
-                                    for i, url in enumerate(urls_to_show):
-                                        st.image(url, use_container_width=True, caption=f"Photo {i+1}" if len(urls_to_show) > 1 else None)
-
-                                except Exception as e:
-                                    st.error(f"Failed to load image URL: {str(e)}")
-                                    st.caption(f"URL attempted: {image_url[:60]}...")
+                                for i, url in enumerate(urls_to_show):
+                                    st.image(url, width="stretch", caption=f"Photo {i+1}" if len(urls_to_show) > 1 else None)
                                 st.markdown("---")
                             grid_idx += 1
                 else:
@@ -379,6 +346,12 @@ with tab1:
                     st.markdown("---")
                     for task in tasks:
                         st.markdown(f"- {task['task_name']}")
+
+        if len(logs) >= st.session_state.log_limit:
+            st.caption(f"Showing the {len(logs)} most recent log rows. Older logs may exist (a checkout at the very end may be partial).")
+            if st.button("⬇️ Load Older Logs", width="stretch"):
+                st.session_state.log_limit += LOG_PAGE_SIZE
+                st.rerun()
 
     st.markdown("---")
     st.subheader("🛠️ Data Management")
@@ -410,11 +383,11 @@ with tab1:
             data=csv,
             file_name="detailed_closing_logs.csv",
             mime="text/csv",
-            use_container_width=True
+            width="stretch"
         )
 
     with col_clear:
-        if st.button("🗑️ Clear All Logs", type="secondary", use_container_width=True):
+        if st.button("🗑️ Clear All Logs", type="secondary", width="stretch"):
             st.session_state.confirm_clear = True
 
     if st.session_state.get("confirm_clear", False):
@@ -422,29 +395,33 @@ with tab1:
         col_confirm, col_cancel = st.columns(2)
 
         with col_confirm:
-            if st.button("🚨 Yes, Delete ALL Logs", type="primary", use_container_width=True):
+            if st.button("🚨 Yes, Delete ALL Logs", type="primary", width="stretch"):
                 try:
                     # Delete all rows where id is not 0 (which is always true)
-                    response = supabase.table('closing_logs').delete().neq('id', 0).execute()
+                    supabase.table('closing_logs').delete().neq('id', 0).execute()
                     st.success("All logs successfully deleted.")
                     st.session_state.confirm_clear = False
+                    fetch_logs.clear()
                     st.rerun()
                 except Exception as e:
                     st.error(f"Failed to delete logs: {str(e)}")
 
         with col_cancel:
-            if st.button("Cancel", use_container_width=True):
+            if st.button("Cancel", width="stretch"):
                 st.session_state.confirm_clear = False
                 st.rerun()
 
 with tab2:
     st.subheader("🤖 AI Reference Standards")
-    st.markdown("Upload clean reference photos and set AI strictness levels. If a task has no reference photo, it will automatically pass verification.")
+    st.markdown(
+        "Upload clean reference photos and set AI strictness levels. If a task has no reference photo, "
+        "the AI still grades it using the task name and details (best judgment), so add a reference photo "
+        "for stricter and more consistent grading."
+    )
 
-    # Fetch existing AI references
+    # Fetch existing AI references (cached briefly; cleared whenever a reference is saved here)
     try:
-        ref_response = supabase.table('ai_references').select('*').execute()
-        existing_refs = {row['task_key']: row for row in ref_response.data}
+        existing_refs = fetch_ai_references()
     except Exception as e:
         st.error(f"Failed to load AI references: {e}")
         existing_refs = {}
@@ -465,39 +442,26 @@ with tab2:
             col_img, col_settings = st.columns(2)
 
             ref_data = existing_refs.get(task_key)
-            current_strictness = ref_data['strictness'] if ref_data else 5
+            current_strictness = (ref_data.get('strictness') if ref_data else None) or 5
 
             with col_img:
                 st.markdown("**Current Reference Photos**")
-                if ref_data and ref_data['photo_data']:
-                    img_val = ref_data['photo_data']
-                    if img_val and str(img_val).strip() not in ['', 'None']:
-                        import json
-                        urls_to_show = []
-                        if str(img_val).startswith("["):
-                            try:
-                                urls_to_show = json.loads(img_val)
-                            except:
-                                urls_to_show = []
-                        elif str(img_val).startswith("http"):
-                            urls_to_show = [img_val]
-
-                        if urls_to_show:
-                            for i, url in enumerate(urls_to_show):
-                                st.image(url, use_container_width=True, caption=f"Reference {i+1}" if len(urls_to_show) > 1 else None)
-                        else:
-                            st.error("Invalid or legacy reference image format.")
-                    else:
-                        st.info("No reference photos uploaded.")
+                urls_to_show = parse_photo_urls(ref_data.get('photo_data')) if ref_data else []
+                raw_photo_data = str((ref_data or {}).get('photo_data') or "").strip()
+                if urls_to_show:
+                    for i, url in enumerate(urls_to_show):
+                        st.image(url, width="stretch", caption=f"Reference {i+1}" if len(urls_to_show) > 1 else None)
+                elif raw_photo_data not in ("", "None"):
+                    st.error("Invalid or legacy reference image format.")
                 else:
                     st.info("No reference photos uploaded.")
 
             with col_settings:
-                if st.button("⚙️ Configure AI Reference", use_container_width=True, key=f"btn_cfg_{ui_key}"):
+                if st.button("⚙️ Configure AI Reference", width="stretch", key=f"btn_cfg_{ui_key}"):
                     ai_reference_dialog(task_key, current_strictness, ref_data)
 
                 st.markdown("---")
-                if st.button("🔬 Test AI Strictness", key=f"test_btn_{ui_key}", use_container_width=True):
+                if st.button("🔬 Test AI Strictness", key=f"test_btn_{ui_key}", width="stretch"):
                     task_details_text = task_dict.get('details', '')
                     test_strictness_dialog(task_key, current_strictness, ref_data, task_details=task_details_text)
 

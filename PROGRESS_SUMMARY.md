@@ -1,31 +1,52 @@
 ### 🚀 Progress Summary & Current App State
 
 **Primary Directive:**
-Development is focused on the **new version** (`app_vers2.py`), which utilizes a bulk-upload workflow. The original version (`app.py` / sequential camera workflow) is being kept stored as a backup, but no new features should be applied to it unless explicitly requested.
+Development is focused on the **new version** (`app_vers2.py`), which utilizes a bulk-upload workflow. The original version (`app.py` / sequential camera workflow) is kept as a legacy fallback; no new features should be applied to it unless explicitly requested. (The old `backup_v1/` snapshot was removed – it lives in git history, e.g. commit `81ed728`.)
 
-**Key Accomplishments & Current Architecture:**
+**Modules**
 
-1. **Storage Migration (Supabase Storage):**
-   - We migrated from storing heavy Base64 strings in the database to uploading images to a Supabase Storage bucket (`closing-photos`).
-   - The application now saves the public `image_url` in the `closing_logs` database table. The Manager/Reviewer app (`reviewer_app.py`) was updated to render these URLs.
-   - **Important:** Backward compatibility for Base64 `photo_data` in the `closing_logs` table has been explicitly **removed**. `reviewer_app.py` enforces strict rendering of `image_url`.
+| File | Role |
+| :--- | :--- |
+| `app_vers2.py` | Closer (employee) app: bulk photo upload → AI verify → retakes → log. |
+| `reviewer_app.py` | Manager dashboard: review logs, AI reference/strictness setup, station config. |
+| `ai_validator.py` | Gemini auditing. Structured JSON output, numeric task IDs, labelled image parts. |
+| `storage_utils.py` | Shared helpers: photo URL parsing, cached/parallel reference downloads, deduplicated parallel uploads. |
+| `config.py` | Supabase client + cached `fetch_station_tasks()` (JSON fallback). |
+| `components/bulk_uploader_comp` | Custom HTML/JS multi-photo uploader with client-side compression (max edge 1024px, JPEG q0.7). |
+| `tests/` | Offline pytest suite (see *Testing*). |
 
-2. **Android Multi-file Upload Fix (Custom Component):**
-   - Standard Streamlit multi-file uploaders crashed Android Chrome due to memory constraints.
-   - We built a custom HTML/JS component (`components/bulk_uploader_comp`) that intercepts the device's native file selection, compresses the images client-side via a hidden canvas (max 1080px resolution), and sends lightweight Base64 strings back to Streamlit.
+**Key behaviours to remember**
 
-3. **Bulk AI Processing (`ai_validator.py`):**
-   - Created a new function `validate_bulk_photos_with_ai` that takes the batch of uploaded photos and holistically matches them to the station's required tasks, grading them simultaneously.
+1. **Verification statuses:** every task result is `PASS`, `FAIL` or `ERROR`.
+   - `ERROR` = the AI could not be reached / returned something unusable (or a task was missing from the reply). It is **never** treated as a pass. The closer app shows "Could not verify" and enables *Re-Verify* even with no new photos.
+   - A `PASS` that doesn't point at a valid photo is downgraded to `FAIL`, so a passed task is never logged with an unrelated photo.
+   - No `GEMINI_API_KEY` → `ERROR`, unless the local-dev secret `AI_SKIP_WITHOUT_KEY = true` is set (then everything auto-passes).
+2. **Task matching:** Gemini grades tasks by numeric ID (position in the checklist), not by name. Results/references/logs are still keyed `"<station>_<task>"`, so `app_vers2.py` drops duplicate task names within a station.
+3. **Retakes:** re-verify sends the NEW retake photos plus the earlier matched photos for the failed tasks (labelled `PREVIOUS ATTEMPT`, context only – the model is told NEW photos win).
+4. **Uploader state:** Streamlit custom components keep their last value in the browser. The uploaders are therefore keyed with a counter (`uploader_nonce`, `retake_uploader_nonce`, `ref_nonce_<task>`) that is bumped after every consumed batch / reset so stale photos can never reappear. Use `reset_station_state()` for any full reset.
+5. **Final logging:** distinct photos are uploaded once, in parallel (already-uploaded photos are remembered in `session_state.uploaded_urls` so a retry never re-sends them), then **one** `closing_logs` insert is made for the whole checkout (no partial/duplicate rows on retry).
+6. **Storage:** photos are in the Supabase Storage bucket `closing-photos`; `closing_logs.image_url` and `ai_references.photo_data` both hold a **JSON array of public URLs** (a bare URL is also tolerated). The old Base64 `photo_data` support in `closing_logs` is gone. Note: *Clear All Logs* deletes rows only – the image files stay in the bucket.
+7. **Caching:** reference rows (60 s) and downloaded reference images (in-process LRU) are cached for the closer app; the manager's log list and reference list are cached for 30 s (use *Refresh Logs*). Manager edits to references clear the manager process's caches immediately; the closer app picks them up within ~60 s.
+8. **Manager dashboard:** logs load 200 rows at a time (*Load Older Logs*). Tasks without a reference photo are still graded by the AI from the task name/details.
+9. **Mobile layout:** we rely on native `st.columns` and accept Streamlit's vertical stacking on mobile (CSS-grid hacks were tried and reverted). The bulk-upload thumbnail gallery sits in a collapsed `st.expander`.
+10. **Task management bugs fixed earlier:** no forced `ValueError` fallback when the DB is empty; *Restore Default Tasks* seeds empty DBs; the JSON fallback only runs when the query itself fails.
 
-4. **UI Fixes (`app_vers2.py` & `reviewer_app.py`):**
-   - The bulk upload thumbnail preview gallery is placed inside a collapsed `st.expander` to save mobile screen space ("Tuck It Away" UI).
-   - Note: We previously tried to force side-by-side mobile layouts with CSS grid hacks, but reverted this per user request. We rely on native `st.columns` and accept Streamlit's default mobile vertical stacking.
+**Secrets** (`.streamlit/secrets.toml`, see `secrets.toml.example`)
+- `[supabase] URL / KEY` (or `SUPABASE_URL` / `SUPABASE_KEY`)
+- `GEMINI_API_KEY` – required for verification
+- `MANAGER_PASSWORD` – manager dashboard code (falls back to `manager123`; set your own!)
+- Optional: `GEMINI_MODEL` (default `gemini-3.1-flash-lite`), `AI_SKIP_WITHOUT_KEY` (local dev only)
 
-5. **Database Bug Fixes (Manager App):**
-   - Fixed the "Task Edit" bug in the Manager app by removing a forced `ValueError` fallback to `default_tasks.json` that occurred when the database was completely empty.
-   - Added a "Restore Default Tasks" button to help seed empty databases.
-   - If the database query strictly fails (e.g., offline/PGRST errors), the JSON fallback is still gracefully executed.
+**Testing**
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+- `tests/test_ai_validator.py` – response→result mapping, wrong-photo protection, ERROR handling, retake labelling.
+- `tests/test_storage_utils.py` – URL parsing, dedup/parallel uploads, partial-failure retry, reference fetching, image cache.
+- `tests/test_closer_app.py` – end-to-end closer flows via Streamlit `AppTest` (pass, service error + retry, retakes, upload failure + retry, Close Shift reset).
+- `tests/test_reviewer_app.py` – dashboard smoke tests (rendering, caching, pagination, copy).
 
-**Important Data Context for the Next Session:**
-- `closing_logs` table (user submissions): Uses Supabase Storage URLs (`image_url`). `photo_data` column is deprecated/unused.
-- `ai_references` table (manager baseline photos): Still stores raw Base64 strings in the `photo_data` column. These have not been migrated to Supabase Storage yet because they are updated infrequently. If modifying AI Reference logic, be aware it relies on Base64.
+**Dependencies:** `requirements.txt` is pinned to the versions deployed on Streamlit Cloud (Python 3.14). `plotly` was removed (unused). Bump versions deliberately.
+
+**Deprecations handled:** `use_container_width` → `width="stretch"` everywhere (requires Streamlit ≥ 1.50; pinned 1.68.0).

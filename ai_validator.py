@@ -2,342 +2,395 @@
 AI Photo Standard Auditor Module
 Evaluates submission photos against clean baseline standards using Google Gemini.
 
-
-
-
-
-
+Design notes
+------------
+* Gemini is asked for **structured JSON** (response schema) instead of free text, so we no
+  longer depend on brittle line-by-line text parsing or on the model echoing task names
+  back exactly. Every checklist task is referred to by a numeric ID.
+* Every result carries one of three statuses:
+    - "PASS":  the task was verified.
+    - "FAIL":  the AI looked at the photos and the task was not done / not shown.
+    - "ERROR": the AI could not be reached or returned an unusable answer. This is *never*
+               silently converted into a pass (or a fail) -- callers should offer a retry.
+* Photos are sent as labelled image parts, so the model never has to guess which image is
+  which. Retake photos are labelled NEW and earlier photos PREVIOUS ATTEMPT.
 """
-import streamlit as st
+import hashlib
+import time
 from datetime import datetime
+from typing import Dict, List, Literal, Optional, Tuple
+
 import pytz
-from google import genai
-import io
-from PIL import Image
+from pydantic import BaseModel, Field
 
-def validate_photo_with_ai(baseline_image_bytes, submission_photo_bytes, strictness_level, task_name="the task", task_details=""):
-    """
-    Evaluates a submission photo using Gemini 3.6.
-    If a baseline is provided, it compares the submission to the baseline.
-    If no baseline is provided, it evaluates if the task_name was completed based on the photo.
-    Returns status ('PASS'/'FAIL') and reasoning.
-    baseline_image_bytes can be a single byte string or a list of byte strings.
-    submission_photo_bytes can be a single byte string or a list of byte strings.
-    """
-    try:
-        api_key = st.secrets.get("GEMINI_API_KEY")
-        if not api_key:
-            return {
-                "status": "PASS",
-                "confidence": 1.0,
-                "reason": "AI Verification skipped (No API key found)."
-            }
+DEFAULT_MODEL = "gemini-3.1-flash-lite"
+REQUEST_TIMEOUT_MS = 60_000
+MAX_ATTEMPTS = 2
 
-        client = genai.Client(api_key=api_key)
+STATUS_PASS = "PASS"
+STATUS_FAIL = "FAIL"
+STATUS_ERROR = "ERROR"
 
-        if not isinstance(submission_photo_bytes, list):
-            submission_photo_bytes = [submission_photo_bytes]
 
-        img_submissions = [Image.open(io.BytesIO(b)) for b in submission_photo_bytes]
+# ---------------------------------------------------------------------------
+# Structured output schemas
+# ---------------------------------------------------------------------------
+class TaskGrade(BaseModel):
+    task_id: int = Field(description="The numeric ID of the checklist task being graded, exactly as shown in the checklist.")
+    result: Literal["PASS", "FAIL"] = Field(description="PASS only if the photos prove the task was completed properly.")
+    reason: str = Field(description="A one-sentence explanation of why it passed or failed.")
+    feedback: str = Field(description='If FAIL: a highly specific observation of what is dirty, missing or out of place (or that the photos do not show the correct area). If PASS: "None".')
+    matched_photo_numbers: List[int] = Field(description="The numbers of the photos (as labelled) that show the equipment/area for this task. Must contain at least one number when the result is PASS.")
 
-        # Map strictness (1-10) to prompt instructions
-        if strictness_level >= 8:
-            strictness_prompt = "You must be EXTREMELY STRICT. If there is even a single crumb, speck of grease, or minor difference in cleanliness, you must FAIL the submission."
-        elif strictness_level <= 3:
-            strictness_prompt = "You should be VERY LOOSE. Only FAIL the submission if the station is visibly trashed, very dirty, or obviously not cleaned at all. Ignore minor details."
-        else:
-            strictness_prompt = "Use a NORMAL level of strictness. The station should look generally clean, but minor, negligible imperfections are okay."
 
-        details_text = f"Task Details: {task_details}\n" if task_details else ""
-        eastern = pytz.timezone('US/Eastern')
-        current_date = datetime.now(eastern).strftime("%B %d, %Y")
+class BulkGrade(BaseModel):
+    grades: List[TaskGrade]
 
-        if baseline_image_bytes:
-            if not isinstance(baseline_image_bytes, list):
-                baseline_image_bytes = [baseline_image_bytes]
 
-            img_baselines = [Image.open(io.BytesIO(b)) for b in baseline_image_bytes]
-            prompt = f"""
-            You are a strict restaurant manager auditing a closing shift. Today's date is {current_date}. If you are evaluating expiration dates or food labels, use this date to determine if a product is expired. IMPORTANT: If a label shows a date that is equal to or AFTER {current_date}, it is NOT expired and you must NOT fail it for being expired.
-            I am providing you with {len(img_baselines) + len(img_submissions)} images:
-            Image(s) 1 through {len(img_baselines)}: The clean reference standard(s) for the task "{task_name}". The submission photo MUST look exactly like these references to pass.
-            Image(s) {len(img_baselines) + 1} through {len(img_baselines) + len(img_submissions)}: The employee's submitted photo(s).
+class SingleGrade(BaseModel):
+    result: Literal["PASS", "FAIL"]
+    reason: str = Field(description="A one-sentence explanation of why it passed or failed.")
+    feedback: str = Field(description='If FAIL: a highly specific observation of what is dirty or out of place, or that the photo does not show the correct area. If PASS: "None".')
 
-            {details_text}
 
-            Your job is to strictly compare the employee's submitted photo(s) to the reference standard(s) and determine if the employee cleaned the station properly.
-            CRITICAL REFERENCE CHECK: The submitted photo(s) MUST clearly show the exact same workspace, equipment, or area depicted in the reference image(s). If the submitted photo shows a completely different area, or if it is impossible to verify that it is the same area shown in the reference, you MUST FAIL the submission.
-            If multiple reference photos are provided, the employee's photo(s) should be compared against all aspects shown in the references.
-            If multiple submission photos are provided, they collectively prove the task was completed. Do not just read the task name, look at what the reference image is actually showing you is supposed to be clean or completed.
+class AIServiceError(Exception):
+    """Raised when Gemini cannot be reached or returns an unusable response."""
 
-            Strictness Level Instruction: {strictness_prompt}
 
-            You must return your response in EXACTLY this format, with no markdown formatting or other words:
-            RESULT: PASS or FAIL
-            REASON: A one-sentence explanation of why it passed or failed.
-            FEEDBACK: If the result is FAIL, provide a highly specific, granular observation of exactly what is dirty or out of place (e.g., "There is a crumb on the left side of the cutting board"), or state if the submitted photo does not show the correct area. If PASS, say "None".
-            """
-            contents = [prompt] + img_baselines + img_submissions
-        else:
-            prompt = f"""
-            You are a strict restaurant manager auditing a closing shift. Today's date is {current_date}. If you are evaluating expiration dates or food labels, use this date to determine if a product is expired. IMPORTANT: If a label shows a date that is equal to or AFTER {current_date}, it is NOT expired and you must NOT fail it for being expired.
-            I am providing you with {len(img_submissions)} photo(s) submitted by an employee.
+# ---------------------------------------------------------------------------
+# Small helpers (pure / easily testable)
+# ---------------------------------------------------------------------------
+def _task_key(station_name: str, task_name: str) -> str:
+    return f"{station_name}_{task_name}"
 
-            Your job is to look at the photo(s) and determine if the task "{task_name}" was completed properly. Because there is no reference standard image provided, you must use your best judgment based on the task name, task details, and regular logic to determine if the task is complete. (For example, if the task is to clean a floor, and there is a mop bucket left in the middle of the floor, or visible debris, you should fail it).
 
-            {details_text}
+def _photo_hash(photo_bytes: bytes) -> str:
+    return hashlib.sha256(photo_bytes).hexdigest()
 
-            Strictness Level Instruction: {strictness_prompt}
 
-            You must return your response in EXACTLY this format, with no markdown formatting or other words:
-            RESULT: PASS or FAIL
-            REASON: A one-sentence explanation of why it passed or failed.
-            FEEDBACK: If the result is FAIL, provide a highly specific, granular observation of exactly what is dirty or out of place (e.g., "There is a crumb on the left side of the cutting board"). If PASS, say "None".
-            """
-            contents = [prompt] + img_submissions
+def _dedupe(photos: List[bytes]) -> List[bytes]:
+    """Remove byte-identical photos while preserving order."""
+    seen, unique = set(), []
+    for p in photos or []:
+        h = _photo_hash(p)
+        if h not in seen:
+            seen.add(h)
+            unique.append(p)
+    return unique
 
-        # Use gemini-3.1-flash-lite as it is fast and supports multimodal inputs
-        chat = client.chats.create(model='gemini-3.1-flash-lite')
-        response = chat.send_message(contents)
-        response_text = response.text.strip()
 
-        # Parse response
-        status = "FAIL"
-        reason = "AI failed to provide a reason."
-        feedback = ""
+def _sniff_mime(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:4] == b"GIF8":
+        return "image/gif"
+    return "image/jpeg"
 
-        for line in response_text.split('\n'):
-            line = line.strip()
-            if line.startswith("RESULT:"):
-                result_str = line.replace("RESULT:", "").strip().upper()
-                if "PASS" in result_str:
-                    status = "PASS"
-            elif line.startswith("REASON:"):
-                reason = line.replace("REASON:", "").strip()
-            elif line.startswith("FEEDBACK:"):
-                feedback_str = line.replace("FEEDBACK:", "").strip()
-                if feedback_str.lower() != "none":
-                    feedback = feedback_str
 
-        return {
-            "status": status,
-            "confidence": 0.95,
-            "reason": reason,
-            "feedback": feedback
-        }
+def _image_part(data: bytes):
+    """Wrap raw image bytes for Gemini without decoding them with Pillow first."""
+    from google.genai import types
+    return types.Part.from_bytes(data=data, mime_type=_sniff_mime(data))
 
-    except Exception as e:
-        return {
-            "status": "PASS", # Fail open if API errors out
-            "confidence": 0.0,
-            "reason": f"AI error occurred, auto-passed: {str(e)}"
-        }
 
-def validate_bulk_photos_with_ai(tasks_list, station_name, references_dict, submission_bytes_list):
-    """
-    Takes a list of tasks for a station and a raw list of uploaded photo bytes.
-    Uses Gemini to holistically analyze all photos and figure out which photo
-    satisfies which task, grading them simultaneously against reference images if provided.
-    """
-    if not submission_bytes_list:
-        results = {}
-        for t in tasks_list:
-            task_key = f"{station_name}_{t['task']}"
-            results[task_key] = {
-                "status": "FAIL",
-                "confidence": 1.0,
-                "reason": "No photos were uploaded.",
-                "feedback": "Please upload photos of the station."
-            }
-        return results, {}
+def _strictness_instruction(level: int) -> str:
+    if level >= 8:
+        return "EXTREMELY STRICT: fail if there is even a single crumb, speck of grease, or minor difference in cleanliness compared to the reference."
+    if level <= 3:
+        return "VERY LOOSE: only fail if the area is visibly trashed, very dirty, or obviously not cleaned. Ignore minor details."
+    return "NORMAL: the area should look generally clean; minor, negligible imperfections are okay."
 
+
+def _today_eastern() -> str:
+    return datetime.now(pytz.timezone("US/Eastern")).strftime("%B %d, %Y")
+
+
+def _date_rule(current_date: str) -> str:
+    return (
+        f"Today's date is {current_date}. If you are evaluating expiration dates or food labels, use this date to "
+        f"determine if a product is expired. IMPORTANT: If a label shows a date that is equal to or AFTER "
+        f"{current_date}, it is NOT expired and you must NOT fail it for being expired."
+    )
+
+
+def _clean_feedback(feedback: Optional[str]) -> str:
+    fb = (feedback or "").strip()
+    return "" if fb.lower() in ("", "none", "n/a", "na") else fb
+
+
+def _get_secret(name: str, default=None):
     try:
         import streamlit as st
-        from google import genai
-        import io
-        from PIL import Image
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
 
-        api_key = st.secrets.get("GEMINI_API_KEY")
+
+def _get_api_key() -> Optional[str]:
+    return _get_secret("GEMINI_API_KEY")
+
+
+def _skip_without_key_enabled() -> bool:
+    """Local-dev escape hatch: only when AI_SKIP_WITHOUT_KEY is set do we auto-pass without an API key."""
+    return str(_get_secret("AI_SKIP_WITHOUT_KEY", "")).strip().lower() in ("1", "true", "yes")
+
+
+def _model_name() -> str:
+    return str(_get_secret("GEMINI_MODEL", DEFAULT_MODEL))
+
+
+def _call_gemini(api_key: str, contents: list, schema):
+    """Call Gemini and return a validated `schema` instance. Raises AIServiceError on failure."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=0.0,
+    )
+
+    last_error: Optional[Exception] = None
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            response = client.models.generate_content(model=_model_name(), contents=contents, config=config)
+            return schema.model_validate_json(response.text)
+        except Exception as e:  # network error, quota, safety block, malformed JSON...
+            last_error = e
+            if attempt < MAX_ATTEMPTS - 1:
+                time.sleep(1.5 * (attempt + 1))
+    raise AIServiceError(str(last_error))
+
+
+def _error_result(message: str) -> dict:
+    return {"status": STATUS_ERROR, "reason": message, "feedback": "Tap Re-Verify to try again."}
+
+
+# ---------------------------------------------------------------------------
+# Single task (manager "Test AI Strictness" tool)
+# ---------------------------------------------------------------------------
+def validate_photo_with_ai(baseline_image_bytes, submission_photo_bytes, strictness_level, task_name="the task", task_details=""):
+    """
+    Evaluates submission photo(s) for ONE task.
+    If a baseline is provided, the submission is compared to it; otherwise the task is judged
+    from the task name/details alone.
+    baseline_image_bytes / submission_photo_bytes can be a single bytes object or a list.
+    Returns {"status": PASS|FAIL|ERROR, "reason": str, "feedback": str}.
+    """
+    try:
+        api_key = _get_api_key()
         if not api_key:
-            # Fake pass for local dev if no key
-            results = {}
-            fake_photos = {}
-            for i, t in enumerate(tasks_list):
-                task_key = f"{station_name}_{t['task']}"
-                results[task_key] = {
-                    "status": "PASS",
-                    "confidence": 1.0,
-                    "reason": "AI Verification skipped (No API key).",
-                    "feedback": "None"
-                }
-                fake_photos[task_key] = submission_bytes_list[i % len(submission_bytes_list)]
-            return results, fake_photos
+            if _skip_without_key_enabled():
+                return {"status": STATUS_PASS, "reason": "AI Verification skipped (AI_SKIP_WITHOUT_KEY is set and no API key found).", "feedback": ""}
+            return _error_result("GEMINI_API_KEY is not configured, so photos cannot be verified.")
 
-        client = genai.Client(api_key=api_key)
+        submissions = submission_photo_bytes if isinstance(submission_photo_bytes, list) else [submission_photo_bytes]
+        baselines = baseline_image_bytes or []
+        if baselines and not isinstance(baselines, list):
+            baselines = [baselines]
 
-        # Prepare all submission images for Gemini
-        submission_images = []
-        for b in submission_bytes_list:
-            submission_images.append(Image.open(io.BytesIO(b)))
+        details_text = f"Task Details: {task_details}\n" if task_details else ""
+        strictness_text = _strictness_instruction(strictness_level)
 
-        # Prepare reference images and build tasks text
-        contents = []
-        tasks_text = "Here is the checklist of tasks that needed to be completed:\n"
+        if baselines:
+            instructions = f"""You are a strict restaurant manager auditing a closing shift. {_date_rule(_today_eastern())}
 
-        has_references = False
-        ref_text_block = "Reference Standard Images:\n"
-
-        # We will keep a separate list of images to append to contents
-        reference_images = []
-        ref_counter = 1
-
-        # Overall strictness calculation
-        total_strictness = 0
-        strictness_count = 0
-
-        for t in tasks_list:
-            task_name = t['task']
-            task_details = t.get('details', '')
-            task_key = f"{station_name}_{task_name}"
-
-            strictness = 5
-            ref_data = references_dict.get(task_key, {})
-            if isinstance(ref_data, dict):
-                strictness = ref_data.get('strictness', 5)
-                ref_bytes_list = ref_data.get('photo_data')
-            else:
-                ref_bytes_list = None
-
-            total_strictness += strictness
-            strictness_count += 1
-
-            task_description_with_details = f"- {task_name}"
-            if task_details:
-                task_description_with_details += f" (Details: {task_details})"
-            tasks_text += task_description_with_details + "\n"
-
-            if ref_bytes_list:
-                if not isinstance(ref_bytes_list, list):
-                    ref_bytes_list = [ref_bytes_list]
-                has_references = True
-                for rb in ref_bytes_list:
-                    reference_images.append(Image.open(io.BytesIO(rb)))
-                    ref_text_block += f"Image {len(submission_images) + ref_counter}: This is a clean reference standard for '{task_name}'. The submission photo MUST look like this reference to pass.\n"
-                    ref_counter += 1
-
-        avg_strictness = total_strictness / max(1, strictness_count)
-
-        if avg_strictness >= 8:
-            strictness_prompt = "You should be EXTREMELY STRICT. If there is even a single crumb, speck of grease, or minor difference in cleanliness compared to the reference, you must FAIL the submission."
-        elif avg_strictness <= 3:
-            strictness_prompt = "You should be VERY LOOSE. Only FAIL the submission if the station is visibly trashed, very dirty, or obviously not cleaned at all. Ignore minor details."
+Task: "{task_name}"
+{details_text}
+You will receive {len(baselines)} clean REFERENCE photo(s) followed by {len(submissions)} employee SUBMISSION photo(s), each labelled.
+Strictly compare the submission photo(s) to the reference standard(s) and decide whether the employee completed the task properly. The submission MUST look like the references.
+CRITICAL REFERENCE CHECK: the submitted photo(s) MUST clearly show the exact same workspace, equipment, or area depicted in the reference(s). If they show a different area, or it is impossible to verify it is the same area, you MUST FAIL.
+If there are several references, compare against all aspects shown. If there are several submission photos, they collectively prove the task. Look at what the references actually show must be clean or completed; do not rely on the task name alone.
+Strictness: {strictness_text}"""
         else:
-            strictness_prompt = "Use a NORMAL level of strictness. The station should look generally clean, but minor, negligible imperfections are okay."
+            instructions = f"""You are a strict restaurant manager auditing a closing shift. {_date_rule(_today_eastern())}
 
+Task: "{task_name}"
+{details_text}
+You will receive {len(submissions)} employee SUBMISSION photo(s), each labelled. There is no reference standard, so use the task name, task details and ordinary logic to decide whether the task was completed properly. (For example, if the task is to clean a floor and a mop bucket is left in the middle of it, or there is visible debris, fail it.)
+Strictness: {strictness_text}"""
 
-        eastern = pytz.timezone('US/Eastern')
-        current_date = datetime.now(eastern).strftime("%B %d, %Y")
+        contents: list = [instructions]
+        for i, b in enumerate(baselines, 1):
+            contents += [f"REFERENCE photo {i} (clean standard for '{task_name}'):", _image_part(b)]
+        for i, b in enumerate(submissions, 1):
+            contents += [f"SUBMISSION photo {i} (employee's photo):", _image_part(b)]
 
-        prompt = f"""
-        You are a strict restaurant manager auditing a closing shift for the '{station_name}' station. Today's date is {current_date}. If you are evaluating expiration dates or food labels, use this date to determine if a product is expired. IMPORTANT: If a label shows a date that is equal to or AFTER {current_date}, it is NOT expired and you must NOT fail it for being expired.
-        I am providing you with {len(submission_images)} photos taken by the employee of their completed station (Images 1 through {len(submission_images)}).
-
-        {ref_text_block if has_references else ""}
-
-        {tasks_text}
-
-        Your job is to look at ALL the employee's submitted photos collectively and determine if EACH task on the checklist was completed properly.
-        Because these are bulk photos, you must figure out which submitted photo(s) show the equipment/area for each task.
-        If a task requires cleaning a specific item, and that item is NOT visible in ANY of the submitted photos, you must FAIL that task.
-
-        If clean reference standard images are provided for a task, you MUST strictly compare the employee's submitted photos against ALL specific reference standards for that task to determine if they cleaned it properly. The submitted photos must satisfy the visual requirements of all references for that task, as well as any specific requirements in the 'Details' text for that task. Do not just read the task name, look at what the reference image is actually showing you is supposed to be clean or completed.
-        CRITICAL REFERENCE CHECK: When matching employee photos to a task with a reference standard, the employee photo(s) MUST clearly show the exact same workspace, equipment, or area depicted in the reference image(s). If no submitted photo clearly shows the same area as the reference, you MUST FAIL the task.
-        If a task does NOT have a reference standard image, you must use your best judgment based on the task name, task details, and regular logic to determine if the task is complete. (For example, if the task is to clean a floor, and there is a mop bucket left in the middle of the floor, or visible debris, you should fail it).
-
-        Strictness Level Instruction: {strictness_prompt}
-
-        You must return your response in EXACTLY this format, with one block per task exactly matching the task name:
-
-        TASK: [Exact Task Name]
-        RESULT: PASS or FAIL
-        REASON: A one-sentence explanation of why it passed or failed.
-        FEEDBACK: If the result is FAIL, provide a highly specific observation of what is dirty, missing, or if the submitted photos do not show the correct area. If PASS, say "None".
-        MATCHED_PHOTO_INDEXES: A comma-separated list of the indexes (1 to {len(submission_images)}) of the EMPLOYEE photos that best prove this task. If none prove it, say 1.
-
-        (Repeat this block for every single task on the checklist).
-        """
-
-        # Put prompt first, then submission images, then reference images
-        contents = [prompt] + submission_images + reference_images
-
-        chat = client.chats.create(model='gemini-3.1-flash-lite')
-        response = chat.send_message(contents)
-        response_text = response.text.strip()
-
-        # Parse response
-        results = {}
-        mapped_photos = {}
-
-        # Default all to fail initially
-        for t in tasks_list:
-            task_key = f"{station_name}_{t['task']}"
-            results[task_key] = {
-                "status": "FAIL",
-                "confidence": 0.0,
-                "reason": "AI failed to grade this task.",
-                "feedback": "No grading block found in AI response."
-            }
-            # Give it a random photo by default so it doesn't crash
-            mapped_photos[task_key] = [submission_bytes_list[0]]
-
-        # Very basic parsing
-        current_task_key = None
-
-        for line in response_text.split('\n'):
-            line = line.strip()
-            if line.startswith("TASK:"):
-                task_name = line.replace("TASK:", "").strip()
-                current_task_key = f"{station_name}_{task_name}"
-                if current_task_key in results:
-                    results[current_task_key] = {"status": "FAIL", "reason": "", "feedback": ""}
-            elif line.startswith("RESULT:") and current_task_key and current_task_key in results:
-                result_str = line.replace("RESULT:", "").strip().upper()
-                if "PASS" in result_str:
-                    results[current_task_key]["status"] = "PASS"
-                else:
-                    results[current_task_key]["status"] = "FAIL"
-            elif line.startswith("REASON:") and current_task_key and current_task_key in results:
-                results[current_task_key]["reason"] = line.replace("REASON:", "").strip()
-            elif line.startswith("FEEDBACK:") and current_task_key and current_task_key in results:
-                fb = line.replace("FEEDBACK:", "").strip()
-                if fb.lower() != "none":
-                    results[current_task_key]["feedback"] = fb
-            elif line.startswith("MATCHED_PHOTO_INDEXES:") and current_task_key and current_task_key in results:
-                idx_str = line.replace("MATCHED_PHOTO_INDEXES:", "").strip()
-                indexes = []
-                for part in idx_str.split(','):
-                    try:
-                        idx = int(part.strip()) - 1
-                        if 0 <= idx < len(submission_bytes_list):
-                            indexes.append(idx)
-                    except:
-                        pass
-
-                if indexes:
-                    mapped_photos[current_task_key] = [submission_bytes_list[i] for i in indexes]
-
-        return results, mapped_photos
-
+        grade = _call_gemini(api_key, contents, SingleGrade)
+        return {
+            "status": STATUS_PASS if grade.result == "PASS" else STATUS_FAIL,
+            "reason": grade.reason.strip() or "No reason given.",
+            "feedback": _clean_feedback(grade.feedback),
+        }
+    except AIServiceError as e:
+        return _error_result(f"AI service error: {str(e)[:150]}")
     except Exception as e:
-        results = {}
-        fake_photos = {}
-        for i, t in enumerate(tasks_list):
-            task_key = f"{station_name}_{t['task']}"
-            results[task_key] = {
-                "status": "FAIL",
-                "confidence": 0.0,
-                "reason": f"AI error occurred: {str(e)}",
-                "feedback": ""
+        return _error_result(f"Unexpected error while verifying: {str(e)[:150]}")
+
+
+# ---------------------------------------------------------------------------
+# Bulk (closer app)
+# ---------------------------------------------------------------------------
+def _build_bulk_results(response: BulkGrade, tasks_list: List[dict], station_name: str, pool: List[bytes]) -> Tuple[dict, dict]:
+    """
+    Convert the model's structured grades into (results, mapped_photos).
+
+    * Tasks are matched by numeric ID (1-based position in tasks_list), never by name.
+    * A task missing from the response is an ERROR (retryable), not a silent pass or fail.
+    * A PASS that does not point at any valid photo is downgraded to FAIL -- we must never log
+      a "passed" task with an unrelated photo attached.
+    """
+    results: Dict[str, dict] = {}
+    mapped: Dict[str, List[bytes]] = {}
+
+    grades_by_id: Dict[int, TaskGrade] = {}
+    for g in response.grades:
+        grades_by_id.setdefault(g.task_id, g)
+
+    for task_id, task in enumerate(tasks_list, 1):
+        key = _task_key(station_name, task["task"])
+        grade = grades_by_id.get(task_id)
+
+        if grade is None:
+            results[key] = {
+                "status": STATUS_ERROR,
+                "reason": "The AI did not return a grade for this task.",
+                "feedback": "Tap Re-Verify to try again.",
             }
-            fake_photos[task_key] = [submission_bytes_list[0]]
-        return results, fake_photos
+            continue
+
+        photo_indexes: List[int] = []
+        for n in grade.matched_photo_numbers:
+            if 1 <= n <= len(pool) and (n - 1) not in photo_indexes:
+                photo_indexes.append(n - 1)
+        photos = [pool[i] for i in photo_indexes]
+
+        if grade.result == "PASS" and not photos:
+            results[key] = {
+                "status": STATUS_FAIL,
+                "reason": "The AI marked this task as done but could not point to a photo that proves it.",
+                "feedback": "Take a clear photo showing the area for this task, then re-verify.",
+            }
+            continue
+
+        results[key] = {
+            "status": STATUS_PASS if grade.result == "PASS" else STATUS_FAIL,
+            "reason": grade.reason.strip() or "No reason given.",
+            "feedback": _clean_feedback(grade.feedback),
+        }
+        if photos:
+            mapped[key] = photos
+
+    return results, mapped
+
+
+def _all_tasks_result(tasks_list, station_name, status, reason, feedback="") -> dict:
+    return {_task_key(station_name, t["task"]): {"status": status, "reason": reason, "feedback": feedback} for t in tasks_list}
+
+
+def validate_bulk_photos_with_ai(tasks_list, station_name, references_dict, submission_bytes_list, prior_photos_by_task=None):
+    """
+    Grade a batch of station photos against the station's checklist in a single Gemini call.
+
+    Args:
+        tasks_list: list of task dicts ({"task": str, "details": str?, ...}) to grade.
+        station_name: station name (used for task keys and prompting).
+        references_dict: {task_key: {"photo_data": [bytes], "strictness": int}} reference standards.
+        submission_bytes_list: the employee's NEW photos.
+        prior_photos_by_task: optional {task_key: [bytes]} photos from an earlier attempt. They are
+            included (labelled PREVIOUS ATTEMPT) so a task that was not re-photographed can still be
+            judged, but the model is told that NEW photos always win.
+
+    Returns:
+        (results, mapped_photos) where
+        results = {task_key: {"status": PASS|FAIL|ERROR, "reason": str, "feedback": str}}
+        mapped_photos = {task_key: [bytes, ...]} the photos that prove each task (only when the AI
+        pointed at valid photos).
+    """
+    new_photos = _dedupe(submission_bytes_list)
+
+    # Build the photo pool: NEW photos first, then any distinct PREVIOUS ATTEMPT photos.
+    pool = list(new_photos)
+    seen = {_photo_hash(p) for p in pool}
+    for task in tasks_list:
+        for p in (prior_photos_by_task or {}).get(_task_key(station_name, task["task"]), []) or []:
+            h = _photo_hash(p)
+            if h not in seen:
+                seen.add(h)
+                pool.append(p)
+    n_new = len(new_photos)
+    n_prior = len(pool) - n_new
+
+    if not pool:
+        return _all_tasks_result(tasks_list, station_name, STATUS_FAIL, "No photos were uploaded.", "Please upload photos of the station."), {}
+
+    try:
+        api_key = _get_api_key()
+        if not api_key:
+            if _skip_without_key_enabled():
+                results = _all_tasks_result(tasks_list, station_name, STATUS_PASS, "AI Verification skipped (AI_SKIP_WITHOUT_KEY is set and no API key found).")
+                mapped = {_task_key(station_name, t["task"]): [pool[i % len(pool)]] for i, t in enumerate(tasks_list)}
+                return results, mapped
+            return _all_tasks_result(tasks_list, station_name, STATUS_ERROR, "GEMINI_API_KEY is not configured, so photos cannot be verified.", "Contact your manager."), {}
+
+        # --- checklist text, with per-task strictness and reference images -----------------
+        checklist_lines = []
+        reference_parts: list = []
+        for task_id, task in enumerate(tasks_list, 1):
+            key = _task_key(station_name, task["task"])
+            ref = references_dict.get(key, {}) if references_dict else {}
+            strictness = ref.get("strictness", 5) if isinstance(ref, dict) else 5
+            ref_photos = (ref.get("photo_data") or []) if isinstance(ref, dict) else []
+            if ref_photos and not isinstance(ref_photos, list):
+                ref_photos = [ref_photos]
+
+            line = f"[{task_id}] {task['task']}"
+            if task.get("details"):
+                line += f" (Details: {task['details']})"
+            line += f" -- Strictness {strictness}/10: {_strictness_instruction(strictness)}"
+            line += " -- HAS REFERENCE PHOTO(S)" if ref_photos else " -- no reference photo (use best judgment)"
+            checklist_lines.append(line)
+
+            for n, rb in enumerate(_dedupe(ref_photos), 1):
+                reference_parts += [f"REFERENCE standard {n} for task [{task_id}] '{task['task']}' (clean/complete standard; the employee's photo must show this same area):", _image_part(rb)]
+
+        retake_rules = ""
+        if n_prior:
+            retake_rules = f"""
+RETAKES: Photos labelled NEW (1-{n_new}) are the employee's latest submission. Photos labelled PREVIOUS ATTEMPT ({n_new + 1}-{len(pool)}) are older photos from an earlier attempt, included only so tasks that were NOT re-photographed can still be judged. If a NEW photo shows the same equipment/area as a PREVIOUS ATTEMPT photo, judge ONLY the NEW photo and ignore any problems visible in the older one. Never mention, cite or penalize a PREVIOUS ATTEMPT photo when a NEW photo covers that area.
+"""
+
+        instructions = f"""You are a strict restaurant manager auditing a closing shift for the '{station_name}' station. {_date_rule(_today_eastern())}
+
+You will receive {len(pool)} labelled photo(s) from the employee, then any labelled reference standard photos.
+{retake_rules}
+CHECKLIST (grade EVERY task and refer to it by its numeric ID):
+{chr(10).join(checklist_lines)}
+
+Rules:
+- Look at ALL the employee's photos collectively and decide whether EACH task was completed properly. Work out which photo(s) show the equipment/area for each task.
+- Employees may include unrelated or irrelevant photos. A photo only counts toward a task if it clearly shows that task's equipment/area. Ignore photos that are unrelated to every task.
+- If the item/area for a task is NOT visible in ANY photo, you MUST FAIL that task.
+- If a task has reference standard photo(s), strictly compare against ALL of them and also satisfy the task's Details. The employee's photo(s) MUST clearly show the exact same workspace, equipment, or area as the reference(s); otherwise FAIL. Look at what the reference actually shows must be clean or completed; do not rely on the task name alone.
+- If a task has no reference photo, use your best judgment from the task name, details and ordinary logic (e.g. if a mop bucket is left in the middle of a floor that should be clean, or there is visible debris, fail it).
+- Apply each task's own strictness instruction.
+- For every task, matched_photo_numbers lists the photo number(s) that show it (as labelled). It must be non-empty for a PASS."""
+
+        contents: list = [instructions]
+        for i, b in enumerate(pool, 1):
+            label = "NEW" if i <= n_new else "PREVIOUS ATTEMPT"
+            contents += [f"Employee photo {i} ({label}):", _image_part(b)]
+        contents += reference_parts
+
+        response = _call_gemini(api_key, contents, BulkGrade)
+        return _build_bulk_results(response, tasks_list, station_name, pool)
+
+    except AIServiceError as e:
+        return _all_tasks_result(tasks_list, station_name, STATUS_ERROR, f"AI service error: {str(e)[:150]}", "Tap Re-Verify to try again."), {}
+    except Exception as e:
+        return _all_tasks_result(tasks_list, station_name, STATUS_ERROR, f"Unexpected error while verifying: {str(e)[:150]}", "Tap Re-Verify to try again."), {}

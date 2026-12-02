@@ -76,6 +76,9 @@
         for (let i = 0; i < files.length; i++) {
             fileUrls.push(URL.createObjectURL(files[i]));
         }
+        // Allow re-selecting the same file later (otherwise no 'change' event fires).
+        // Object URLs are already created, so clearing the input is safe.
+        fileInput.value = '';
 
         for (let i = 0; i < fileUrls.length; i++) {
             const objectUrl = fileUrls[i];
@@ -112,6 +115,35 @@ Error details: ${errors.join(', ')}`;
         sendMessageToStreamlitClient("streamlit:setComponentValue", {value: compressedImages});
     });
 
+    // Output tuning: smaller payloads upload and analyse faster with no visible quality
+    // loss for cleaning-compliance photos.
+    const MAX_SIZE = 1024;
+    const JPEG_QUALITY = 0.7;
+
+    // Scale `source` (ImageBitmap or HTMLImageElement) so its longest edge is <= MAX_SIZE and
+    // return it as a JPEG data URL.
+    function encodeJpeg(source, srcWidth, srcHeight) {
+        let width = srcWidth;
+        let height = srcHeight;
+        const longest = Math.max(width, height);
+        if (longest > MAX_SIZE) {
+            const scale = MAX_SIZE / longest;
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+        }
+
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(source, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+
+        // Release the canvas backing store promptly (helps on low-memory Android devices)
+        canvas.width = 0;
+        canvas.height = 0;
+        return dataUrl;
+    }
+
     async function compressImage(objectUrl) {
         // Try createImageBitmap first (more memory efficient)
         if ('createImageBitmap' in window) {
@@ -120,32 +152,11 @@ Error details: ${errors.join(', ')}`;
                 const response = await fetch(objectUrl);
                 const blob = await response.blob();
                 const bitmap = await createImageBitmap(blob);
-
-                const canvas = document.createElement('canvas');
-                let width = bitmap.width;
-                let height = bitmap.height;
-
-                const MAX_SIZE = 1080;
-                if (width > height) {
-                    if (width > MAX_SIZE) {
-                        height *= MAX_SIZE / width;
-                        width = MAX_SIZE;
-                    }
-                } else {
-                    if (height > MAX_SIZE) {
-                        width *= MAX_SIZE / height;
-                        height = MAX_SIZE;
-                    }
+                try {
+                    return encodeJpeg(bitmap, bitmap.width, bitmap.height);
+                } finally {
+                    bitmap.close();
                 }
-
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(bitmap, 0, 0, width, height);
-
-                const compressedDataUrl = canvas.toDataURL('image/jpeg', 0.8);
-                bitmap.close();
-                return compressedDataUrl;
             } catch (e) {
                 console.warn("createImageBitmap failed, falling back to Image object", e);
                 // Fall back to Image object
@@ -158,30 +169,7 @@ Error details: ${errors.join(', ')}`;
 
             img.onload = () => {
                 try {
-                    const canvas = document.createElement('canvas');
-                    let width = img.width;
-                    let height = img.height;
-
-                    const MAX_SIZE = 1080;
-                    if (width > height) {
-                        if (width > MAX_SIZE) {
-                            height *= MAX_SIZE / width;
-                            width = MAX_SIZE;
-                        }
-                    } else {
-                        if (height > MAX_SIZE) {
-                            width *= MAX_SIZE / height;
-                            height = MAX_SIZE;
-                        }
-                    }
-
-                    canvas.width = width;
-                    canvas.height = height;
-                    const ctx = canvas.getContext('2d');
-                    ctx.drawImage(img, 0, 0, width, height);
-
-                    // Output as JPEG with 0.8 quality
-                    resolve(canvas.toDataURL('image/jpeg', 0.8));
+                    resolve(encodeJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height));
                 } catch (e) {
                     reject(e);
                 }

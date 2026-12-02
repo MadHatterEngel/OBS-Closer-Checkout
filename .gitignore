@@ -6,3 +6,6 @@ reviewer_log.txt
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Test caches
+.pytest_cache/

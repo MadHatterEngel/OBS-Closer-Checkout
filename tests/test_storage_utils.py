@@ -1,0 +1,158 @@
+import pytest
+
+import storage_utils as su
+
+
+# ---------------------------------------------------------------------------
+# parse_photo_urls
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("value,expected", [
+    (None, []),
+    ("", []),
+    ("   ", []),
+    ("None", []),
+    ("not a url", []),
+    ("[not json", []),
+    ("https://x.test/a.jpg", ["https://x.test/a.jpg"]),
+    ('["https://x.test/a.jpg", "https://x.test/b.jpg"]', ["https://x.test/a.jpg", "https://x.test/b.jpg"]),
+    ('["https://x.test/a.jpg", "", 5, null]', ["https://x.test/a.jpg"]),
+    ("[]", []),
+])
+def test_parse_photo_urls(value, expected):
+    assert su.parse_photo_urls(value) == expected
+
+
+# ---------------------------------------------------------------------------
+# upload_photos
+# ---------------------------------------------------------------------------
+class FakeUploader:
+    def __init__(self, fail_for=()):
+        self.fail_for = set(fail_for)
+        self.uploaded = []
+
+    def __call__(self, photo_bytes, prefix):
+        if photo_bytes in self.fail_for:
+            raise RuntimeError("network down")
+        self.uploaded.append(photo_bytes)
+        return f"https://storage.test/{prefix}{len(self.uploaded)}.jpg"
+
+
+def test_upload_deduplicates_identical_photos(monkeypatch):
+    fake = FakeUploader()
+    monkeypatch.setattr(su, "_upload_one", fake)
+
+    urls = su.upload_photos([b"a", b"a", b"b", b"a"])
+
+    assert sorted(fake.uploaded) == [b"a", b"b"]
+    assert set(urls) == {su.photo_hash(b"a"), su.photo_hash(b"b")}
+
+
+def test_upload_skips_photos_already_in_cache(monkeypatch):
+    fake = FakeUploader()
+    monkeypatch.setattr(su, "_upload_one", fake)
+    cache = {su.photo_hash(b"a"): "https://storage.test/already.jpg"}
+
+    su.upload_photos([b"a", b"b"], cache)
+
+    assert fake.uploaded == [b"b"]
+    assert cache[su.photo_hash(b"a")] == "https://storage.test/already.jpg"
+
+
+def test_upload_partial_failure_keeps_successes_so_retry_only_resends_failures(monkeypatch):
+    fake = FakeUploader(fail_for={b"bad"})
+    monkeypatch.setattr(su, "_upload_one", fake)
+    cache = {}
+
+    with pytest.raises(su.UploadError):
+        su.upload_photos([b"good", b"bad"], cache)
+
+    assert su.photo_hash(b"good") in cache and su.photo_hash(b"bad") not in cache
+
+    # Retry after the network recovers: only the failed photo is uploaded again.
+    fake.fail_for.clear()
+    fake.uploaded.clear()
+    su.upload_photos([b"good", b"bad"], cache)
+    assert fake.uploaded == [b"bad"]
+
+
+def test_upload_nothing_to_do_returns_cache(monkeypatch):
+    monkeypatch.setattr(su, "_upload_one", FakeUploader())
+    assert su.upload_photos([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# fetch_reference_map
+# ---------------------------------------------------------------------------
+def test_fetch_reference_map_downloads_images_and_defaults_strictness(monkeypatch):
+    rows = [
+        {"task_key": "Grill_A", "photo_data": '["https://x.test/1.jpg", "https://x.test/2.jpg"]', "strictness": 8},
+        {"task_key": "Grill_B", "photo_data": "https://x.test/3.jpg", "strictness": None},
+        {"task_key": "Grill_C", "photo_data": None, "strictness": 3},
+    ]
+    monkeypatch.setattr(su, "_fetch_reference_rows", lambda keys: rows)
+    monkeypatch.setattr(su, "_download_one", lambda url: url.encode())
+
+    refs = su.fetch_reference_map(["Grill_A", "Grill_B", "Grill_C"])
+
+    assert refs["Grill_A"] == {"photo_data": [b"https://x.test/1.jpg", b"https://x.test/2.jpg"], "strictness": 8}
+    assert refs["Grill_B"] == {"photo_data": [b"https://x.test/3.jpg"], "strictness": 5}
+    assert refs["Grill_C"] == {"photo_data": [], "strictness": 3}
+
+
+def test_fetch_reference_map_skips_failed_downloads(monkeypatch):
+    rows = [{"task_key": "Grill_A", "photo_data": '["https://x.test/ok.jpg", "https://x.test/broken.jpg"]', "strictness": 5}]
+    monkeypatch.setattr(su, "_fetch_reference_rows", lambda keys: rows)
+    monkeypatch.setattr(su, "_download_one", lambda url: None if "broken" in url else b"ok")
+
+    assert su.fetch_reference_map(["Grill_A"])["Grill_A"]["photo_data"] == [b"ok"]
+
+
+def test_fetch_reference_map_with_no_keys_makes_no_queries(monkeypatch):
+    def boom(keys):
+        raise AssertionError("should not query")
+
+    monkeypatch.setattr(su, "_fetch_reference_rows", boom)
+    assert su.fetch_reference_map([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# download cache
+# ---------------------------------------------------------------------------
+def test_download_is_cached_and_evicts_oldest(monkeypatch):
+    su.clear_image_cache()
+    monkeypatch.setattr(su, "IMAGE_CACHE_MAX_ENTRIES", 2)
+    calls = []
+
+    class Resp:
+        status_code = 200
+
+        def __init__(self, url):
+            self.content = url.encode()
+
+    def fake_get(url, timeout):
+        calls.append(url)
+        return Resp(url)
+
+    monkeypatch.setattr(su.requests, "get", fake_get)
+
+    assert su._download_one("u1") == b"u1"
+    assert su._download_one("u1") == b"u1"   # served from cache
+    assert calls == ["u1"]
+
+    su._download_one("u2")
+    su._download_one("u3")                   # evicts u1 (oldest)
+    su._download_one("u1")
+    assert calls == ["u1", "u2", "u3", "u1"]
+    su.clear_image_cache()
+
+
+def test_download_non_200_is_none_and_not_cached(monkeypatch):
+    su.clear_image_cache()
+
+    class Resp:
+        status_code = 404
+        content = b"nope"
+
+    monkeypatch.setattr(su.requests, "get", lambda url, timeout: Resp())
+    assert su._download_one("missing") is None
+    assert su._cache_get("missing") is None

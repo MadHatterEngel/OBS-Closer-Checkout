@@ -182,7 +182,7 @@ if st.session_state.verification_results is None:
         can_submit = len(missing_tasks) == 0
         btn_label = "Verify & Submit All" if can_submit else f"Capture {len(missing_tasks)} Remaining & Submit"
 
-        if auto_submit or st.button(btn_label, type="primary", use_container_width=True):
+        if auto_submit or st.button(btn_label, type="primary", width="stretch"):
             if not employee_name:
                 st.error("Employee Identifier is required.")
                 st.session_state.sequential_mode = False
@@ -260,7 +260,7 @@ else:
                 with st.expander("ℹ️ Details"):
                     st.write(task_dict['details'])
 
-            if res["status"] == "FAIL":
+            if res["status"] in ("FAIL", "ERROR"):
                 all_passed = False
                 st.error(f"❌ FAILED: {res['reason']}")
                 if res.get('feedback'):
@@ -292,7 +292,7 @@ else:
         st.markdown("---")
 
     if not all_passed:
-        if st.button("Re-Verify Pending Duties", type="primary", use_container_width=True):
+        if st.button("Re-Verify Pending Duties", type="primary", width="stretch"):
             with st.spinner("🤖 Re-evaluating updated photos simultaneously..."):
                 tasks_to_verify = [f"{station}_{t['task']}" for t in tasks_for_station if st.session_state.verification_results[f"{station}_{t['task']}"]["status"] != "PASS"]
                 if tasks_to_verify:
