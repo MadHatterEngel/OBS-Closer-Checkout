@@ -3,6 +3,7 @@
 streamlit==1.68.0
 pandas==3.1.2
 Pillow==13.0.0
+pillow-heif==1.9.0
 supabase==2.34.1
 google-genai==3.6.1
 pydantic==2.14.4

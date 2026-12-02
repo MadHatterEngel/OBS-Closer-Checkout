@@ -7,7 +7,7 @@ from datetime import datetime
 import pytz
 from config import supabase, fetch_station_tasks
 from ai_validator import validate_bulk_photos_with_ai
-from storage_utils import fetch_reference_map, fetch_reference_urls, upload_photos, photo_hash
+from storage_utils import fetch_reference_map, fetch_reference_urls, upload_photos, photo_hash, normalize_image_bytes
 from ui_styling import apply_custom_css, apply_mobile_tweaks
 from components import bulk_uploader
 
@@ -50,12 +50,13 @@ def resolve_station_from_query(station_names):
 
 
 def decode_photos(b64_list, warning_text):
-    """Decode a list of (possibly data-URL) base64 strings into raw bytes, skipping bad ones."""
+    """Decode base64/data-URL photos and normalize any HEIC/oversized fallback uploads to JPEG."""
     decoded = []
     for b64_str in b64_list:
         try:
             clean_b64 = b64_str.split(",")[1] if "," in b64_str else b64_str
-            decoded.append(base64.b64decode(clean_b64))
+            raw = base64.b64decode(clean_b64)
+            decoded.append(normalize_image_bytes(raw))
         except Exception:
             st.warning(warning_text)
     return decoded

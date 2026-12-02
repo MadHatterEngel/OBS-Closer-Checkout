@@ -10,6 +10,7 @@ Performance notes
   remembered in a caller-supplied dict so a retry never re-uploads photos.
 """
 import hashlib
+import io
 import json
 import threading
 import uuid
@@ -19,12 +20,22 @@ from typing import Dict, Iterable, List, Optional
 
 import requests
 import streamlit as st
+from PIL import Image, ImageOps
+
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
 
 BUCKET = "closing-photos"
 MAX_WORKERS = 6
 DOWNLOAD_TIMEOUT_SECONDS = 10
 IMAGE_CACHE_MAX_ENTRIES = 128
 REFERENCE_ROWS_TTL_SECONDS = 60
+IMAGE_MAX_EDGE = 1024
+IMAGE_JPEG_QUALITY = 75
+PASSTHROUGH_JPEG_MAX_BYTES = 450_000
 
 
 class UploadError(Exception):
@@ -42,6 +53,37 @@ def _supabase():
 # ---------------------------------------------------------------------------
 def photo_hash(photo_bytes: bytes) -> str:
     return hashlib.sha256(photo_bytes).hexdigest()
+
+
+def normalize_image_bytes(
+    raw_bytes: bytes,
+    max_size: int = IMAGE_MAX_EDGE,
+    quality: int = IMAGE_JPEG_QUALITY,
+) -> bytes:
+    """
+    Ensure uploaded image bytes are a web/Gemini-ready JPEG resized to <= `max_size` px.
+
+    Already-compressed JPEGs from the browser canvas pass straight through without re-encoding.
+    HEIC/HEIF (e.g., Samsung High Efficiency / iPhone photos), PNG, WebP, or oversized raw JPEGs
+    from the mobile fallback path are decoded via Pillow (+ pillow-heif), EXIF-oriented,
+    resized, and encoded to JPEG.
+    """
+    if not raw_bytes:
+        raise ValueError("Empty image data.")
+
+    # Fast path: browser canvas already produced a reasonably sized JPEG.
+    if raw_bytes[:3] == b"\xff\xd8\xff" and len(raw_bytes) <= PASSTHROUGH_JPEG_MAX_BYTES:
+        return raw_bytes
+
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        if max(img.size) > max_size:
+            img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=quality, optimize=True)
+        return out.getvalue()
 
 
 def parse_photo_urls(value) -> List[str]:

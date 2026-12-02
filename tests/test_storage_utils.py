@@ -170,3 +170,54 @@ def test_download_non_200_is_none_and_not_cached(monkeypatch):
     monkeypatch.setattr(su.requests, "get", lambda url, timeout: Resp())
     assert su._download_one("missing") is None
     assert su._cache_get("missing") is None
+
+
+# ---------------------------------------------------------------------------
+# normalize_image_bytes (HEIC/PNG/oversized fallback normalization)
+# ---------------------------------------------------------------------------
+def test_normalize_small_jpeg_passes_through_unchanged():
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "red").save(buf, format="JPEG")
+    small_jpeg = buf.getvalue()
+
+    assert su.normalize_image_bytes(small_jpeg) is small_jpeg
+
+
+def test_normalize_converts_png_and_resizes_oversized_images():
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (2000, 1000), (10, 20, 30, 128)).save(buf, format="PNG")
+    out = su.normalize_image_bytes(buf.getvalue(), max_size=1024)
+
+    assert out[:3] == b"\xff\xd8\xff"
+    with Image.open(io.BytesIO(out)) as img:
+        assert img.format == "JPEG"
+        assert img.size == (1024, 512)
+
+
+def test_normalize_decodes_heif_images_to_jpeg():
+    import io
+    from PIL import Image
+    import pillow_heif
+
+    heif = pillow_heif.from_pillow(Image.new("RGB", (1200, 600), "blue"))
+    buf = io.BytesIO()
+    heif.save(buf)
+
+    out = su.normalize_image_bytes(buf.getvalue(), max_size=1024)
+    assert out[:3] == b"\xff\xd8\xff"
+    with Image.open(io.BytesIO(out)) as img:
+        assert img.format == "JPEG"
+        assert img.size == (1024, 512)
+
+
+def test_normalize_rejects_empty_or_invalid_bytes():
+    with pytest.raises(ValueError):
+        su.normalize_image_bytes(b"")
+    with pytest.raises(Exception):
+        su.normalize_image_bytes(b"not an image at all")

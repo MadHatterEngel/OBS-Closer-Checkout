@@ -258,57 +258,94 @@
         return dataUrl;
     }
 
-    async function compressImage(file, objectUrl) {
-        let bitmapError = null;
+    const MAX_RAW_FALLBACK_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for raw passthrough
 
-        // 1) Try createImageBitmap directly on the File (lowest memory, no extra fetch)
+    function readBlobAsDataUrl(blob) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+            reader.readAsDataURL(blob);
+        });
+    }
+
+    async function compressImage(file, objectUrl) {
+        const meta = `${file && file.name ? file.name : 'photo'} (${(file && file.type) || 'unknown'}, ${file ? Math.round(file.size / 1024) : 0}KB)`;
+        if (!file || file.size === 0) {
+            throw new Error(`Empty file: ${meta} — wait for cloud download and try again`);
+        }
+
+        let decodeError = null;
+
+        // 1) Try createImageBitmap directly on the File with decode-time resizeWidth
+        //    (avoids allocating a massive 50MP/200MP RGBA bitmap in mobile Chrome RAM).
         if ('createImageBitmap' in window) {
-            try {
-                const bitmap = await createImageBitmap(file);
-                try {
-                    return encodeJpeg(bitmap, bitmap.width, bitmap.height);
-                } finally {
-                    bitmap.close();
-                }
-            } catch (e1) {
-                bitmapError = e1;
-                console.warn("createImageBitmap(file) failed, trying fetch(objectUrl)", e1);
-                // 2) Fallback: fetch blob via Object URL and decode with createImageBitmap
-                try {
+            const attempts = [
+                () => createImageBitmap(file, { resizeWidth: MAX_SIZE, resizeQuality: 'medium' }),
+                () => createImageBitmap(file),
+                async () => {
                     const response = await fetch(objectUrl);
                     const blob = await response.blob();
-                    const bitmap = await createImageBitmap(blob);
+                    return createImageBitmap(blob);
+                },
+            ];
+            for (const attempt of attempts) {
+                try {
+                    const bitmap = await attempt();
                     try {
                         return encodeJpeg(bitmap, bitmap.width, bitmap.height);
                     } finally {
                         bitmap.close();
                     }
-                } catch (e2) {
-                    bitmapError = e2;
-                    console.warn("createImageBitmap(blob) failed, falling back to Image object", e2);
+                } catch (e) {
+                    decodeError = e;
                 }
             }
         }
 
-        // 3) Fallback to Image object
-        return new Promise((resolve, reject) => {
-            const img = new Image();
+        // 2) Fallback to HTMLImageElement
+        try {
+            return await new Promise((resolve, reject) => {
+                const img = new Image();
+                img.onload = () => {
+                    try {
+                        resolve(encodeJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height));
+                    } catch (e) {
+                        reject(e);
+                    }
+                };
+                img.onerror = () => reject(new Error("Image element decode failed"));
+                img.src = objectUrl;
+            });
+        } catch (e) {
+            decodeError = decodeError || e;
+        }
 
-            img.onload = () => {
-                try {
-                    resolve(encodeJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height));
-                } catch (e) {
-                    reject(e);
+        // 3) Raw passthrough fallback: handles HEIC/HEIF (Samsung High Efficiency / iPhone)
+        //    and any other format Chrome cannot decode natively. Python (Pillow + pillow-heif)
+        //    will decode and compress it to a 1024px JPEG server-side.
+        if (file.size <= MAX_RAW_FALLBACK_BYTES) {
+            try {
+                const dataUrl = await readBlobAsDataUrl(file);
+                if (typeof dataUrl === 'string' && dataUrl.length > 32) {
+                    return dataUrl;
                 }
-            };
+            } catch (eRaw1) {
+                try {
+                    const response = await fetch(objectUrl);
+                    const blob = await response.blob();
+                    const dataUrl = await readBlobAsDataUrl(blob);
+                    if (typeof dataUrl === 'string' && dataUrl.length > 32) {
+                        return dataUrl;
+                    }
+                } catch (eRaw2) {
+                    decodeError = eRaw2 || eRaw1;
+                }
+            }
+        }
 
-            img.onerror = () => {
-                const detail = bitmapError ? ` (${bitmapError.message || bitmapError})` : '';
-                reject(new Error(`Image decoding failed${detail}`));
-            };
-
-            img.src = objectUrl;
-        });
+        const detail = decodeError ? `: ${decodeError.message || decodeError}` : '';
+        throw new Error(`Could not read ${meta}${detail}`);
     }
 
     // Initialize component

@@ -10,7 +10,14 @@ import pytz
 from config import supabase, fetch_station_tasks
 from ui_styling import apply_custom_css
 from ai_validator import validate_photo_with_ai
-from storage_utils import parse_photo_urls, download_images, upload_photos, clear_reference_cache, photo_hash
+from storage_utils import (
+    parse_photo_urls,
+    download_images,
+    upload_photos,
+    clear_reference_cache,
+    photo_hash,
+    normalize_image_bytes,
+)
 
 LOG_PAGE_SIZE = 200
 DATA_CACHE_TTL_SECONDS = 30
@@ -63,7 +70,7 @@ def test_strictness_dialog(task_key, current_strictness, ref_data, task_details=
         for b64 in test_image_b64_list:
             try:
                 clean_b64 = b64.split(",")[1] if "," in b64 else b64
-                test_bytes_list.append(base64.b64decode(clean_b64))
+                test_bytes_list.append(normalize_image_bytes(base64.b64decode(clean_b64)))
             except Exception:
                 pass
         if test_bytes_list:
@@ -139,7 +146,7 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
         for b64 in new_image_b64_list:
             try:
                 clean_b64 = b64.split(",")[1] if "," in b64 else b64
-                new_bytes_list.append(base64.b64decode(clean_b64))
+                new_bytes_list.append(normalize_image_bytes(base64.b64decode(clean_b64)))
             except Exception:
                 st.error("Failed to process one or more reference photos.")
         if new_bytes_list:
