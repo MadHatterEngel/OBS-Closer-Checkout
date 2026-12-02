@@ -135,6 +135,18 @@ def clear_reference_cache() -> None:
     clear_image_cache()
 
 
+def fetch_reference_urls(task_keys: Iterable[str]) -> Dict[str, List[str]]:
+    """
+    Return {task_key: [public_url, ...]} for the given task keys using the cached reference query,
+    without downloading image bytes server-side.
+    """
+    task_keys = tuple(dict.fromkeys(task_keys))
+    if not task_keys:
+        return {}
+    rows = _fetch_reference_rows(task_keys)
+    return {row["task_key"]: parse_photo_urls(row.get("photo_data")) for row in rows}
+
+
 def fetch_reference_map(task_keys: Iterable[str]) -> Dict[str, dict]:
     """
     Return {task_key: {"photo_data": [bytes, ...], "strictness": int}} for the given task keys.

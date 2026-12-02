@@ -123,3 +123,28 @@ def test_null_strictness_does_not_crash_the_ai_setup_tab(env):
     # The reference row above has strictness=None; the page must still render.
     at = run_app()
     assert not at.exception
+
+
+def test_flagged_checkouts_are_prioritized_and_highlighted(env):
+    env.rows["closing_logs"] = [
+        {"id": 3, "timestamp": TODAY, "employee_name": "Sam", "station": "Fry - Filter oil",
+         "image_url": '["https://img.test/a.jpg"]', "status": "APPROVED"},
+        {"id": 2, "timestamp": TODAY, "employee_name": "Pat", "station": "Grill - Empty trash",
+         "image_url": "[]", "status": "NEEDS_REVIEW: Item out of stock: No liners"},
+        {"id": 1, "timestamp": TODAY, "employee_name": "Pat", "station": "Grill - Wipe table",
+         "image_url": '["https://img.test/b.jpg"]', "status": "APPROVED"},
+    ]
+    at = run_app()
+    assert not at.exception
+    assert any("flagged for manager review" in w.value.lower() for w in at.warning)
+    # The first checkout expander in the feed must be the flagged Grill checkout, ahead of Fry
+    feed_expanders = [e.label for e in at.expander if "NEEDS REVIEW" in e.label or "tasks verified" in e.label]
+    assert feed_expanders[0].startswith("🚩 NEEDS REVIEW")
+    assert "Grill" in feed_expanders[0]
+    assert any("Item out of stock: No liners" in w.value for w in at.warning)
+
+
+def test_station_config_displays_qr_link_suffix(env):
+    at = run_app()
+    assert not at.exception
+    assert any("?station=Grill" in c.value for c in at.caption)

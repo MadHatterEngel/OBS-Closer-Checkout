@@ -6,10 +6,12 @@ Supabase, the custom uploader component and Gemini are stubbed, so these run off
 import io
 import sys
 import types
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import pytz
 from PIL import Image
 from streamlit.testing.v1 import AppTest
 
@@ -27,6 +29,7 @@ PHOTO_2 = jpeg("green")
 PHOTO_3 = jpeg("blue")
 
 STATION = "Grill"
+STATION_2 = "Fry"
 KEY_A = f"{STATION}_Wipe table"
 KEY_B = f"{STATION}_Empty trash"
 
@@ -35,20 +38,42 @@ KEY_B = f"{STATION}_Empty trash"
 def env(monkeypatch):
     """Stub the external world and return handles to inspect what the app did."""
     supabase = MagicMock(name="supabase")
+    today_name = datetime.now(pytz.timezone("US/Eastern")).strftime("%A")
+
+    station_tasks = {
+        STATION: [{"task": "Wipe table"}, {"task": "Empty trash"}],
+        STATION_2: [
+            {"task": "Filter oil"},
+            {"task": "Detail fryers", "day_of_week": today_name},
+        ],
+    }
 
     config = types.ModuleType("config")
     config.supabase = supabase
-    config.fetch_station_tasks = lambda: {STATION: [{"task": "Wipe table"}, {"task": "Empty trash"}]}
+    config.fetch_station_tasks = lambda: station_tasks
     monkeypatch.setitem(sys.modules, "config", config)
 
+    handles = types.SimpleNamespace(
+        supabase=supabase,
+        station_tasks=station_tasks,
+        validate_calls=[],
+        upload_calls=[],
+        uploader_calls=[],
+        ref_urls={},
+        responses=[],
+    )
+
     components = types.ModuleType("components")
-    components.bulk_uploader = lambda key=None: None
+
+    def fake_bulk_uploader(**kwargs):
+        handles.uploader_calls.append(kwargs)
+        return None
+
+    components.bulk_uploader = fake_bulk_uploader
     monkeypatch.setitem(sys.modules, "components", components)
 
     import ai_validator
     import storage_utils
-
-    handles = types.SimpleNamespace(supabase=supabase, validate_calls=[], upload_calls=[], responses=[])
 
     def fake_validate(tasks, station, references, new_photos, prior_photos_by_task=None):
         handles.validate_calls.append({
@@ -67,6 +92,7 @@ def env(monkeypatch):
 
     monkeypatch.setattr(ai_validator, "validate_bulk_photos_with_ai", fake_validate)
     monkeypatch.setattr(storage_utils, "fetch_reference_map", lambda keys: {})
+    monkeypatch.setattr(storage_utils, "fetch_reference_urls", lambda keys: {k: handles.ref_urls.get(k, []) for k in keys})
     monkeypatch.setattr(storage_utils, "upload_photos", fake_upload)
     monkeypatch.setattr(sys.modules["storage_utils"], "upload_photos", fake_upload)
     return handles
@@ -111,6 +137,7 @@ def test_all_pass_uploads_once_and_inserts_a_single_batch(env):
     rows = insert.call_args.args[0]
     assert [r["station"] for r in rows] == [f"{STATION} - Wipe table", f"{STATION} - Empty trash"]
     assert all(r["employee_name"] == "Pat" for r in rows)
+    assert all(r["status"] == "APPROVED" for r in rows)
     assert any("logged successfully" in s.value for s in at.success)
 
 
@@ -140,7 +167,8 @@ def test_service_error_shows_retry_and_reverify_uses_original_photos(env):
     assert at.session_state["submission_complete"] is True
 
 
-def test_failed_task_retake_sends_new_photos_plus_prior_context(env):
+def test_failed_task_retake_sends_new_photos_plus_prior_context_and_enables_camera(env):
+    env.ref_urls[KEY_B] = ["https://storage.test/clean-trash.jpg"]
     env.responses.append((
         {KEY_A: ok(), KEY_B: {"status": "FAIL", "reason": "Dirty", "feedback": "Crumbs"}},
         {KEY_A: [PHOTO_1], KEY_B: [PHOTO_2]},
@@ -148,8 +176,15 @@ def test_failed_task_retake_sends_new_photos_plus_prior_context(env):
     env.responses.append(({KEY_B: ok()}, {KEY_B: [PHOTO_3]}))
     at = start([PHOTO_1, PHOTO_2])
 
+    env.uploader_calls.clear()
     button(at, "Process & Verify").click().run()
     assert any("FAILED" in e.value for e in at.error)
+    # Retake uploader enables direct camera capture
+    assert any(call.get("show_camera") is True for call in env.uploader_calls)
+    # Clean example reference expander and collapsed Passed Tasks expander are rendered
+    expander_labels = [e.label for e in at.expander]
+    assert any("View Clean Example" in lbl for lbl in expander_labels)
+    assert any("1 Passed Tasks" in lbl for lbl in expander_labels)
     # Nothing to retry yet: no retake photos and no service errors
     assert button(at, "Re-Verify").disabled is True
 
@@ -164,6 +199,59 @@ def test_failed_task_retake_sends_new_photos_plus_prior_context(env):
     assert second["prior"][KEY_B] == [PHOTO_2]                    # earlier matched photo is context only
     assert at.session_state["retake_bytes_list"] == []            # queue cleared after verifying
     assert at.session_state["submission_complete"] is True
+
+
+def test_flag_for_manager_review_completes_checkout_with_needs_review_status(env):
+    env.responses.append((
+        {KEY_A: ok(), KEY_B: {"status": "FAIL", "reason": "Missing trash liner", "feedback": "No bag"}},
+        {KEY_A: [PHOTO_1]},  # No matched photo for KEY_B
+    ))
+    at = start([PHOTO_1])
+
+    button(at, "Process & Verify").click().run()
+    assert not at.exception
+
+    # Flag the failed task for manager review using the default preset
+    button(at, "Flag for Manager Review").click().run()
+
+    assert not at.exception
+    assert at.session_state["submission_complete"] is True
+    insert = env.supabase.table.return_value.insert
+    assert insert.call_count == 1
+    rows = insert.call_args.args[0]
+    status_by_station = {r["station"]: r["status"] for r in rows}
+    assert status_by_station[f"{STATION} - Wipe table"] == "APPROVED"
+    assert status_by_station[f"{STATION} - Empty trash"].startswith("NEEDS_REVIEW:")
+    assert any("flagged for manager review" in s.value for s in at.success)
+
+
+def test_header_locks_during_work_and_switch_station_requires_confirmation(env):
+    at = start([PHOTO_1])
+
+    # Station selectbox is locked while photos are staged
+    assert len(at.selectbox) == 0
+    button(at, "Switch Station").click().run()
+    assert any("Discard your current photos" in w.value for w in at.warning)
+
+    # Cancel keeps photos intact
+    button(at, "Keep Going").click().run()
+    assert at.session_state["submission_bytes_list"] == [PHOTO_1]
+
+    # Confirming wipes state and unlocks station selector
+    button(at, "Switch Station").click().run()
+    button(at, "Yes, Start Over").click().run()
+    assert at.session_state["submission_bytes_list"] == []
+    assert len(at.selectbox) == 1
+
+
+def test_query_param_preselects_station_and_highlights_deep_clean(env):
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.query_params["station"] = "fry"  # case-insensitive match for "Fry"
+    at.run()
+
+    assert not at.exception
+    assert at.session_state["current_station"] == STATION_2
+    assert any("Today's Deep Clean" in w.value and "Detail fryers" in w.value for w in at.warning)
 
 
 def test_upload_failure_does_not_duplicate_rows_and_can_be_retried(env, monkeypatch):
@@ -219,12 +307,16 @@ def test_close_shift_clears_everything_including_uploader_components(env):
 def test_process_requires_employee_name(env):
     at = AppTest.from_file(APP, default_timeout=30)
     at.run()
+    # Uploader stays locked behind a prompt until a name is entered
+    assert any("Enter your name" in i.value for i in at.info)
+
+    # Even if photos are injected directly, verifying without a name fails cleanly
     at.session_state["submission_bytes_list"] = [PHOTO_1]
     at.run()
 
     button(at, "Process & Verify").click().run()
 
-    assert any("Employee Identifier is required" in e.value for e in at.error)
+    assert any("name is required" in e.value.lower() for e in at.error)
     assert env.validate_calls == []
 
 

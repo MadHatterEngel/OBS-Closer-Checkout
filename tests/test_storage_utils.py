@@ -113,6 +113,20 @@ def test_fetch_reference_map_with_no_keys_makes_no_queries(monkeypatch):
 
     monkeypatch.setattr(su, "_fetch_reference_rows", boom)
     assert su.fetch_reference_map([]) == {}
+    assert su.fetch_reference_urls([]) == {}
+
+
+def test_fetch_reference_urls_parses_urls_without_downloading(monkeypatch):
+    rows = [
+        {"task_key": "Grill_A", "photo_data": '["https://x.test/1.jpg", "https://x.test/2.jpg"]', "strictness": 8},
+        {"task_key": "Grill_B", "photo_data": None, "strictness": 5},
+    ]
+    monkeypatch.setattr(su, "_fetch_reference_rows", lambda keys: rows)
+    monkeypatch.setattr(su, "_download_one", lambda url: (_ for _ in ()).throw(AssertionError("should not download")))
+
+    urls = su.fetch_reference_urls(["Grill_A", "Grill_B"])
+
+    assert urls == {"Grill_A": ["https://x.test/1.jpg", "https://x.test/2.jpg"], "Grill_B": []}
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import pandas as pd
 import base64
 import json
 from datetime import datetime, timedelta
+from urllib.parse import urlencode
 import pytz
 from config import supabase, fetch_station_tasks
 from ui_styling import apply_custom_css
@@ -247,6 +248,15 @@ with tab1:
         st.error(f"Database error: {str(e)}")
         logs = []
 
+    def is_flagged_status(status):
+        return str(status or "").upper().startswith("NEEDS_REVIEW")
+
+    def flag_reason_text(status):
+        text = str(status or "").strip()
+        if ":" in text:
+            return text.split(":", 1)[1].strip() or "Flagged by closer"
+        return "Flagged by closer"
+
     # Group logs by checkout (timestamp, employee, base station)
     checkouts = {}
     for log in logs:
@@ -264,15 +274,21 @@ with tab1:
                 'timestamp': log['timestamp'],
                 'employee': log['employee_name'],
                 'station': base_station,
-                'status': log['status'], # Take the status of the first found log
+                'status': log['status'],
+                'flagged_count': 0,
                 'tasks': []
             }
+
+        flagged = is_flagged_status(log.get('status'))
+        if flagged:
+            checkouts[checkout_key]['flagged_count'] += 1
 
         checkouts[checkout_key]['tasks'].append({
             'id': log['id'],
             'task_name': task_name,
             'image_url': log.get('image_url'),
-            'status': log['status']
+            'status': log['status'],
+            'flagged': flagged,
         })
 
     # Allow download and clear even if there are no logs to avoid confusing the user
@@ -286,8 +302,10 @@ with tab1:
                 debug_log["photo_data"] = f"<BASE64 DATA OMITTED FOR SIZE: {len(debug_log['photo_data'])} bytes>"
             st.json(debug_log)
 
+        flagged_checkouts_count = sum(1 for c in checkouts.values() if c['flagged_count'] > 0)
+
         # Summary Metrics
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns(4)
         col1.metric("Total Checkouts", len(checkouts))
 
         # Get the latest submission timestamp
@@ -296,19 +314,45 @@ with tab1:
 
         unique_stations = len(set(c['station'] for c in checkouts.values()))
         col3.metric("Stations Audited", unique_stations)
+        col4.metric("Flagged for Review", flagged_checkouts_count)
+
+        if flagged_checkouts_count > 0:
+            st.warning(f"🚩 **{flagged_checkouts_count} checkout(s) have tasks flagged for manager review.** Shown at the top below.")
 
         st.markdown("---")
         st.subheader("📸 Visual Compliance Feed")
         st.markdown("Click any photo to expand it to full screen.")
 
-        for key, checkout in checkouts.items():
+        show_flagged_only = False
+        if flagged_checkouts_count > 0:
+            show_flagged_only = st.checkbox("🚩 Show flagged checkouts only", value=False)
+
+        # Prioritize flagged checkouts at the top while keeping chronological order within each group
+        ordered_checkouts = sorted(
+            checkouts.items(),
+            key=lambda item: (0 if item[1]['flagged_count'] > 0 else 1),
+        )
+        if show_flagged_only:
+            ordered_checkouts = [item for item in ordered_checkouts if item[1]['flagged_count'] > 0]
+
+        for key, checkout in ordered_checkouts:
             timestamp = checkout['timestamp']
             employee = checkout['employee']
             station = checkout['station']
-            overall_status = checkout['status']
             tasks = checkout['tasks']
+            flagged_count = checkout['flagged_count']
 
-            with st.expander(f"{timestamp} | {employee} — {station} ({len(tasks)} tasks verified)"):
+            if flagged_count > 0:
+                header_label = f"🚩 NEEDS REVIEW | {timestamp} | {employee} — {station} ({flagged_count} flagged, {len(tasks)} total)"
+            else:
+                header_label = f"✅ {timestamp} | {employee} — {station} ({len(tasks)} tasks verified)"
+
+            with st.expander(header_label, expanded=(flagged_count > 0)):
+
+                if flagged_count > 0:
+                    for task in tasks:
+                        if task['flagged']:
+                            st.warning(f"🚩 **{task['task_name']}** — {flag_reason_text(task['status'])}")
 
                 checkout_view_key = f"view_img_checkout_{key}"
                 is_viewing = st.session_state.get(checkout_view_key, False)
@@ -333,19 +377,28 @@ with tab1:
                     for task in tasks:
                         urls_to_show = parse_photo_urls(task.get('image_url'))
 
-                        if urls_to_show:
+                        if urls_to_show or task['flagged']:
                             col = cols[grid_idx % 3]
                             with col:
-                                st.markdown(f"**{task['task_name']}**")
-                                for i, url in enumerate(urls_to_show):
-                                    st.image(url, width="stretch", caption=f"Photo {i+1}" if len(urls_to_show) > 1 else None)
+                                prefix = "🚩 " if task['flagged'] else ""
+                                st.markdown(f"**{prefix}{task['task_name']}**")
+                                if task['flagged']:
+                                    st.caption(f"Flagged: {flag_reason_text(task['status'])}")
+                                if urls_to_show:
+                                    for i, url in enumerate(urls_to_show):
+                                        st.image(url, width="stretch", caption=f"Photo {i+1}" if len(urls_to_show) > 1 else None)
+                                else:
+                                    st.info("No photo attached for flagged task.")
                                 st.markdown("---")
                             grid_idx += 1
                 else:
                     # Just show task list if photos are hidden
                     st.markdown("---")
                     for task in tasks:
-                        st.markdown(f"- {task['task_name']}")
+                        if task['flagged']:
+                            st.markdown(f"- 🚩 **{task['task_name']}** — *{flag_reason_text(task['status'])}*")
+                        else:
+                            st.markdown(f"- ✅ {task['task_name']}")
 
         if len(logs) >= st.session_state.log_limit:
             st.caption(f"Showing the {len(logs)} most recent log rows. Older logs may exist (a checkout at the very end may be partial).")
@@ -481,6 +534,7 @@ with tab3:
     # Use expanders for existing stations
     for station, tasks in station_tasks.items():
         with st.expander(f"Station: {station}"):
+            st.caption(f"🔗 QR / Direct Link suffix: `?{urlencode({'station': station})}` (append to your Closer App URL)")
             st.markdown(f"**Current Tasks for {station}**")
 
             # Display current tasks with a delete button for each

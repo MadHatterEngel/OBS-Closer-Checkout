@@ -7,7 +7,7 @@ from datetime import datetime
 import pytz
 from config import supabase, fetch_station_tasks
 from ai_validator import validate_bulk_photos_with_ai
-from storage_utils import fetch_reference_map, upload_photos, photo_hash
+from storage_utils import fetch_reference_map, fetch_reference_urls, upload_photos, photo_hash
 from ui_styling import apply_custom_css, apply_mobile_tweaks
 from components import bulk_uploader
 
@@ -21,10 +21,32 @@ try:
 except Exception:
     pass
 
+FLAG_PRESETS = [
+    "Already clean (AI mistake)",
+    "Equipment broken / out of service",
+    "Item out of stock",
+    "Other",
+]
+
 
 def task_key_for(station_name, task_name):
     """Generate a consistent task key for state management."""
     return f"{station_name}_{task_name}"
+
+
+def resolve_station_from_query(station_names):
+    """Match `?station=...` URL query parameter (for station QR codes), case-insensitively."""
+    try:
+        raw = st.query_params.get("station")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    target = (raw[0] if isinstance(raw, list) else str(raw)).strip()
+    if target in station_names:
+        return target
+    lower_map = {name.lower(): name for name in station_names}
+    return lower_map.get(target.lower())
 
 
 def decode_photos(b64_list, warning_text):
@@ -68,25 +90,29 @@ STATION_TASKS = fetch_station_tasks()
 
 st.markdown("## 🥩 Closing Protocol")
 
-col1, col2 = st.columns(2)
-with col1:
-    employee_name = st.text_input("Employee Identifier", placeholder="Your name")
-with col2:
-    if not STATION_TASKS:
-        st.error("No stations configured. Please contact your manager.")
-        st.stop()
+if not STATION_TASKS:
+    st.error("No stations configured. Please contact your manager.")
+    st.stop()
 
-    if "current_station" not in st.session_state:
-        st.session_state.current_station = list(STATION_TASKS.keys())[0]
-    station = st.selectbox("Station", list(STATION_TASKS.keys()))
+station_names = list(STATION_TASKS.keys())
 
 # Initialize session state
+if "current_station" not in st.session_state or st.session_state.current_station not in STATION_TASKS:
+    st.session_state.current_station = resolve_station_from_query(station_names) or station_names[0]
+if "employee_name" not in st.session_state:
+    st.session_state.employee_name = ""
 if "task_photos" not in st.session_state:
     st.session_state.task_photos = {}
 if "verification_results" not in st.session_state:
     st.session_state.verification_results = None
+if "pre_flag_results" not in st.session_state:
+    st.session_state.pre_flag_results = {}
 if "submission_complete" not in st.session_state:
     st.session_state.submission_complete = False
+if "logged_at" not in st.session_state:
+    st.session_state.logged_at = None
+if "confirm_reset" not in st.session_state:
+    st.session_state.confirm_reset = False
 if "submission_bytes_list" not in st.session_state:
     st.session_state.submission_bytes_list = []
 if "last_uploader_val" not in st.session_state:
@@ -111,7 +137,10 @@ def reset_station_state():
     """Wipe every piece of per-submission state, including the uploader components."""
     st.session_state.task_photos = {}
     st.session_state.verification_results = None
+    st.session_state.pre_flag_results = {}
     st.session_state.submission_complete = False
+    st.session_state.logged_at = None
+    st.session_state.confirm_reset = False
     st.session_state.submission_bytes_list = []
     st.session_state.last_uploader_val = None
     st.session_state.retake_bytes_list = []
@@ -121,12 +150,60 @@ def reset_station_state():
     st.session_state.retake_uploader_nonce += 1
 
 
-if station != st.session_state.current_station:
-    st.session_state.current_station = station
-    reset_station_state()
-    st.rerun()
+# Lock Station & Name once photos are staged or verification has started, so a stray tap on the
+# Station dropdown cannot accidentally wipe a cook's work.
+work_in_progress = bool(st.session_state.submission_bytes_list or st.session_state.verification_results is not None)
 
-st.subheader(f"{station} Duties")
+if not work_in_progress:
+    col1, col2 = st.columns(2)
+    with col1:
+        st.session_state.employee_name = st.text_input(
+            "Your Name",
+            value=st.session_state.employee_name,
+            placeholder="Enter your name",
+        )
+    with col2:
+        selected_station = st.selectbox(
+            "Station",
+            station_names,
+            index=station_names.index(st.session_state.current_station),
+        )
+        if selected_station != st.session_state.current_station:
+            st.session_state.current_station = selected_station
+            reset_station_state()
+            st.rerun()
+else:
+    col_info, col_reset = st.columns([3, 2])
+    with col_info:
+        display_name = st.session_state.employee_name.strip() or "Name required"
+        st.markdown(f"🧑‍🍳 **{display_name}** &nbsp;•&nbsp; 📍 **{st.session_state.current_station}**")
+    with col_reset:
+        if not st.session_state.submission_complete:
+            if st.button("🔄 Switch Station / Start Over", width="stretch"):
+                st.session_state.confirm_reset = True
+
+    # Safety net: if photos exist before a name was entered, keep the name box accessible.
+    if not st.session_state.employee_name.strip():
+        st.session_state.employee_name = st.text_input(
+            "Your Name",
+            value=st.session_state.employee_name,
+            placeholder="Enter your name",
+        )
+
+    if st.session_state.confirm_reset:
+        st.warning("⚠️ Discard your current photos and start over?")
+        c_yes, c_no = st.columns(2)
+        with c_yes:
+            if st.button("Yes, Start Over", type="primary", width="stretch"):
+                reset_station_state()
+                st.rerun()
+        with c_no:
+            if st.button("Keep Going", width="stretch"):
+                st.session_state.confirm_reset = False
+                st.rerun()
+
+station = st.session_state.current_station
+employee_name = st.session_state.employee_name
 
 eastern = pytz.timezone('US/Eastern')
 current_day = datetime.now(eastern).strftime("%A")
@@ -154,13 +231,23 @@ for t in raw_tasks:
 
 tasks_for_station = filtered_tasks + daily_tasks
 
+st.subheader(f"{station} Duties")
+count_summary = f"{len(tasks_for_station)} tasks today — {len(filtered_tasks)} daily"
+if daily_tasks:
+    count_summary += f" + {len(daily_tasks)} {current_day} deep clean"
+st.caption(count_summary)
+
 # --- MODE 1: BULK COLLECTION ---
 if st.session_state.verification_results is None:
 
-    st.markdown("### 1. Snap Photos")
-    st.info("📸 Use your phone's native camera to snap photos. Upload them all at once below.")
+    if daily_tasks:
+        deep_clean_list = " • ".join(t["task"] for t in daily_tasks)
+        st.warning(f"📅 **Today's Deep Clean ({current_day}):** {deep_clean_list}")
 
-    with st.expander("📋 View Station Checklist", expanded=False):
+    st.markdown("### 1. Snap Photos")
+    st.info("📸 Use your phone's camera to snap photos of your station, then upload them all at once below.")
+
+    with st.expander(f"📋 View Station Checklist ({len(tasks_for_station)} tasks)", expanded=False):
         st.markdown("**Main Tasks**")
         for task_dict in filtered_tasks:
             display_task = f"**{task_dict['task']}**"
@@ -170,7 +257,7 @@ if st.session_state.verification_results is None:
 
         if daily_tasks:
             st.markdown("---")
-            st.markdown("**Deep Clean Tasks**")
+            st.markdown(f"**{current_day} Deep Clean Tasks**")
             for task_dict in daily_tasks:
                 display_task = f"**{task_dict['task']}** ({task_dict['day_of_week']} Deep Clean)"
                 st.markdown(f"- {display_task}")
@@ -179,116 +266,187 @@ if st.session_state.verification_results is None:
 
     st.markdown("### 2. Upload & Process")
 
-    # Custom bulk uploader component (client-side compression for Android)
-    compressed_base64_list = bulk_uploader(key=f"bulk_uploader_comp_{st.session_state.uploader_nonce}")
-
-    if compressed_base64_list and compressed_base64_list != st.session_state.last_uploader_val:
-        st.session_state.last_uploader_val = compressed_base64_list
-        add_new_photos(
-            st.session_state.submission_bytes_list,
-            decode_photos(compressed_base64_list, "⚠️ One photo failed to process. Skipping..."),
+    if not employee_name.strip() and not st.session_state.submission_bytes_list:
+        st.info("👆 Enter your name above to unlock photo upload.")
+    else:
+        # Custom bulk uploader component (client-side compression for Android)
+        compressed_base64_list = bulk_uploader(
+            key=f"bulk_uploader_comp_{st.session_state.uploader_nonce}",
+            show_camera=False,
+            gallery_label="📁 Select Station Photos",
         )
-        # Remount the component so it starts empty and can't re-emit this batch
-        st.session_state.uploader_nonce += 1
-        st.session_state.last_uploader_val = None
-        st.rerun()
 
-    if st.session_state.submission_bytes_list:
-        st.success(f"✅ {len(st.session_state.submission_bytes_list)} photos ready")
-
-        if st.button("🗑️ Clear All Photos", width="stretch"):
-            st.session_state.submission_bytes_list = []
+        if compressed_base64_list and compressed_base64_list != st.session_state.last_uploader_val:
+            st.session_state.last_uploader_val = compressed_base64_list
+            add_new_photos(
+                st.session_state.submission_bytes_list,
+                decode_photos(compressed_base64_list, "⚠️ One photo failed to process. Skipping..."),
+            )
+            # Remount the component so it starts empty and can't re-emit this batch
             st.session_state.uploader_nonce += 1
             st.session_state.last_uploader_val = None
             st.rerun()
 
-        render_photo_review(st.session_state.submission_bytes_list, "remove_thumb", "🔍 Review & Edit Photos")
+        if st.session_state.submission_bytes_list:
+            st.success(f"✅ {len(st.session_state.submission_bytes_list)} photos ready")
 
-    if st.button(
-        "🤖 Process & Verify Station",
-        type="primary",
-        width="stretch",
-        disabled=not st.session_state.submission_bytes_list
-    ):
-        if not employee_name.strip():
-            st.error("Employee Identifier is required.")
-        else:
-            with st.spinner("🤖 AI analyzing photos... This may take 15-30 seconds on mobile..."):
-                try:
-                    task_keys = [task_key_for(station, t["task"]) for t in tasks_for_station]
+            if st.button("🗑️ Clear All Photos", width="stretch"):
+                st.session_state.submission_bytes_list = []
+                st.session_state.uploader_nonce += 1
+                st.session_state.last_uploader_val = None
+                st.rerun()
+
+            render_photo_review(st.session_state.submission_bytes_list, "remove_thumb", "🔍 Review & Edit Photos")
+
+        if st.button(
+            "🤖 Process & Verify Station",
+            type="primary",
+            width="stretch",
+            disabled=not st.session_state.submission_bytes_list
+        ):
+            if not employee_name.strip():
+                st.error("Your name is required before verifying.")
+            else:
+                with st.spinner("🤖 AI analyzing photos... This may take 15-30 seconds on mobile..."):
                     try:
-                        references = fetch_reference_map(task_keys)
+                        task_keys = [task_key_for(station, t["task"]) for t in tasks_for_station]
+                        try:
+                            references = fetch_reference_map(task_keys)
+                        except Exception as e:
+                            references = {}
+                            st.warning(f"⚠️ Could not load reference images: {str(e)[:50]}...")
+
+                        results, mapped_photos = validate_bulk_photos_with_ai(
+                            tasks_for_station,
+                            station,
+                            references,
+                            st.session_state.submission_bytes_list
+                        )
+
+                        st.session_state.verification_results = results
+                        st.session_state.task_photos = mapped_photos
+                        st.rerun()
+
                     except Exception as e:
-                        references = {}
-                        st.warning(f"⚠️ Could not load reference images: {str(e)[:50]}...")
-
-                    results, mapped_photos = validate_bulk_photos_with_ai(
-                        tasks_for_station,
-                        station,
-                        references,
-                        st.session_state.submission_bytes_list
-                    )
-
-                    st.session_state.verification_results = results
-                    st.session_state.task_photos = mapped_photos
-                    st.rerun()
-
-                except Exception as e:
-                    st.error(f"AI verification failed: {str(e)[:100]}...")
-                    st.info("Try refreshing the page and uploading again.")
+                        st.error(f"AI verification failed: {str(e)[:100]}...")
+                        st.info("Try refreshing the page and uploading again.")
 
 
 # --- MODE 2: RESULTS SCREEN ---
 else:
-    st.header("📋 Verification Results")
     results = st.session_state.verification_results
-    all_passed = True
+    needs_attention = []
+    flagged_tasks = []
+    passed_tasks = []
     has_errors = False
 
-    for idx, task_dict in enumerate(tasks_for_station):
-        task = task_dict["task"]
-        if task_dict.get('day_of_week'):
-            display_task = f"**{task}** ({task_dict['day_of_week']} Deep Clean)"
-        else:
-            display_task = f"**{task}**"
-
-        task_key = task_key_for(station, task)
+    for task_dict in tasks_for_station:
+        task_key = task_key_for(station, task_dict["task"])
         res = results.get(task_key, {"status": "ERROR", "reason": "No result found."})
-
-        with st.container():
-            st.markdown(f"{display_task}")
-            if task_dict.get("details"):
-                with st.expander("ℹ️ Details"):
-                    st.write(task_dict["details"])
-
-            if res["status"] == "FAIL":
-                all_passed = False
-                st.error(f"❌ FAILED: {res['reason']}")
-                if res.get("feedback"):
-                    st.warning(f"🔍 AI Feedback: {res['feedback']}")
-
-            elif res["status"] == "ERROR":
-                all_passed = False
+        status = res.get("status")
+        if status == "PASS":
+            passed_tasks.append((task_dict, res))
+        elif status == "NEEDS_REVIEW":
+            flagged_tasks.append((task_dict, res))
+        else:
+            if status == "ERROR":
                 has_errors = True
-                st.warning(f"⚠️ COULD NOT VERIFY: {res['reason']}")
+            needs_attention.append((task_dict, res))
 
-            elif res["status"] == "RETAKEN":
-                all_passed = False
-                st.info("🔄 Photo updated. Ready for re-verification.")
+    total_tasks = max(1, len(tasks_for_station))
+    resolved_count = len(passed_tasks) + len(flagged_tasks)
+    all_resolved = len(needs_attention) == 0
 
-            else:
-                st.success(f"✅ PASSED: {res['reason']}")
+    st.header("📋 Verification Results")
+    st.progress(resolved_count / total_tasks)
 
-        st.markdown("---")
+    if not all_resolved:
+        summary_parts = [f"**{len(passed_tasks)} / {len(tasks_for_station)} Passed**"]
+        summary_parts.append(f"**{len(needs_attention)} need attention**")
+        if flagged_tasks:
+            summary_parts.append(f"**{len(flagged_tasks)} flagged for manager**")
+        st.markdown(" • ".join(summary_parts))
 
-    if not all_passed:
+        # Fetch reference image URLs once for failed tasks (uses cached DB rows, no server image download)
+        try:
+            ref_urls_by_key = fetch_reference_urls([
+                task_key_for(station, td["task"]) for td, _ in needs_attention
+            ])
+        except Exception:
+            ref_urls_by_key = {}
+
+        st.markdown("### ❗ Needs Retake / Attention")
+        for task_dict, res in needs_attention:
+            task = task_dict["task"]
+            display_task = f"**{task}** ({task_dict['day_of_week']} Deep Clean)" if task_dict.get("day_of_week") else f"**{task}**"
+            task_key = task_key_for(station, task)
+
+            with st.container():
+                st.markdown(display_task)
+                if task_dict.get("details"):
+                    with st.expander("ℹ️ Task Details", expanded=False):
+                        st.write(task_dict["details"])
+
+                if res["status"] == "FAIL":
+                    st.error(f"❌ FAILED: {res['reason']}")
+                    if res.get("feedback"):
+                        st.warning(f"🔍 AI Feedback: {res['feedback']}")
+                elif res["status"] == "ERROR":
+                    st.warning(f"⚠️ COULD NOT VERIFY: {res['reason']}")
+                elif res["status"] == "RETAKEN":
+                    st.info("🔄 Photo updated. Ready for re-verification.")
+
+                # Show clean reference example photo(s) when available
+                example_urls = ref_urls_by_key.get(task_key, [])
+                if example_urls:
+                    with st.expander("👀 View Clean Example", expanded=False):
+                        for i, url in enumerate(example_urls):
+                            caption = f"Clean Standard {i + 1}" if len(example_urls) > 1 else "Clean Standard"
+                            st.image(url, width="stretch", caption=caption)
+
+                # Escape hatch for broken equipment, out-of-stock items, or AI false fails
+                if res["status"] == "FAIL":
+                    with st.expander("🚩 Can't fix this? Flag for Manager", expanded=False):
+                        st.caption("Use this if equipment is broken, an item is out of stock, or the AI made a mistake.")
+                        preset = st.selectbox("Reason", FLAG_PRESETS, key=f"flag_preset_{task_key}")
+                        extra_note = st.text_input(
+                            "Short note for manager",
+                            placeholder="Optional details (required if 'Other')",
+                            key=f"flag_note_{task_key}",
+                        )
+                        if st.button("🚩 Flag for Manager Review", key=f"flag_btn_{task_key}", width="stretch"):
+                            note_clean = extra_note.strip()
+                            if preset == "Other" and not note_clean:
+                                st.error("Please enter a short note explaining the issue.")
+                            else:
+                                final_note = (
+                                    f"{preset}: {note_clean}"
+                                    if (note_clean and preset != "Other")
+                                    else (note_clean or preset)
+                                )
+                                st.session_state.pre_flag_results[task_key] = dict(res)
+                                st.session_state.verification_results[task_key] = {
+                                    "status": "NEEDS_REVIEW",
+                                    "reason": final_note,
+                                    "feedback": "",
+                                }
+                                st.rerun()
+
+            st.markdown("---")
+
+        # Retake uploader directly below the failed tasks (no scrolling past passed tasks)
         st.markdown("### 📸 Snap Retakes")
         if has_errors:
-            st.info("Some tasks could not be verified because of an AI/service problem, not because of your photos. Tap **Re-Verify Failed Tasks** to try again, or add new photos first.")
+            st.info("Some tasks could not be verified because of a service issue. Tap **Re-Verify Failed Tasks** to try again, or add new photos first.")
         else:
-            st.info("Upload photos for any failed tasks above. Our AI will automatically figure out which photo belongs to which task.")
+            st.info("Snap a retake photo directly with your camera or pick from your gallery. AI will match each retake automatically.")
 
-        retake_compressed_b64 = bulk_uploader(key=f"retake_bulk_uploader_{st.session_state.retake_uploader_nonce}")
+        retake_compressed_b64 = bulk_uploader(
+            key=f"retake_bulk_uploader_{st.session_state.retake_uploader_nonce}",
+            show_camera=True,
+            camera_label="📷 Snap Retake Now",
+            gallery_label="📁 Pick Retakes from Gallery",
+        )
 
         if retake_compressed_b64 and retake_compressed_b64 != st.session_state.last_retake_uploader_val:
             st.session_state.last_retake_uploader_val = retake_compressed_b64
@@ -302,7 +460,7 @@ else:
             st.rerun()
 
         if st.session_state.retake_bytes_list:
-            st.success(f"✅ {len(st.session_state.retake_bytes_list)} retake photos ready")
+            st.success(f"✅ {len(st.session_state.retake_bytes_list)} retake photo(s) ready")
             render_photo_review(st.session_state.retake_bytes_list, "remove_retake", "🔍 Review & Edit Retakes")
 
         if st.button(
@@ -316,19 +474,17 @@ else:
                     failed_tasks = []
                     prior_photos = {}
 
-                    for task_dict in tasks_for_station:
+                    for task_dict, current_result in needs_attention:
                         task_key = task_key_for(station, task_dict["task"])
-                        current_result = st.session_state.verification_results.get(task_key)
-                        if not current_result or current_result.get("status") != "PASS":
-                            failed_tasks.append(task_dict)
-                            # Give the AI the photos from the earlier attempt too, so a task that
-                            # needs several photos is not judged on the retakes alone. If the earlier
-                            # attempt never produced a match (e.g. a service error), fall back to
-                            # the full original submission.
-                            earlier = st.session_state.task_photos.get(task_key)
-                            if not earlier and (not current_result or current_result.get("status") == "ERROR"):
-                                earlier = st.session_state.submission_bytes_list
-                            prior_photos[task_key] = list(earlier or [])
+                        failed_tasks.append(task_dict)
+                        # Give the AI the photos from the earlier attempt too, so a task that
+                        # needs several photos is not judged on the retakes alone. If the earlier
+                        # attempt never produced a match (e.g. a service error), fall back to
+                        # the full original submission.
+                        earlier = st.session_state.task_photos.get(task_key)
+                        if not earlier and (not current_result or current_result.get("status") == "ERROR"):
+                            earlier = st.session_state.submission_bytes_list
+                        prior_photos[task_key] = list(earlier or [])
 
                     if failed_tasks:
                         try:
@@ -360,12 +516,36 @@ else:
                 except Exception as e:
                     st.error(f"Re-verification failed: {str(e)[:100]}...")
 
-    if all_passed:
+        if flagged_tasks:
+            st.markdown("---")
+            with st.expander(f"🚩 {len(flagged_tasks)} Flagged for Manager Review", expanded=True):
+                for task_dict, res in flagged_tasks:
+                    task_key = task_key_for(station, task_dict["task"])
+                    col_flag_txt, col_undo = st.columns([4, 1])
+                    with col_flag_txt:
+                        st.warning(f"🚩 **{task_dict['task']}** — {res['reason']}")
+                    with col_undo:
+                        if st.button("Undo", key=f"undo_flag_{task_key}", width="stretch"):
+                            prev = st.session_state.pre_flag_results.pop(
+                                task_key,
+                                {"status": "FAIL", "reason": "Unflagged for retake.", "feedback": ""},
+                            )
+                            st.session_state.verification_results[task_key] = prev
+                            st.rerun()
+
+        if passed_tasks:
+            with st.expander(f"✅ {len(passed_tasks)} Passed Tasks", expanded=False):
+                for task_dict, res in passed_tasks:
+                    st.markdown(f"- ✅ **{task_dict['task']}** — {res['reason']}")
+
+    else:
         if not st.session_state.get("submission_complete", False):
             current_time = datetime.now(eastern).strftime("%Y-%m-%d %H:%M:%S")
+            # Passed tasks must have at least one verified photo; flagged tasks may or may not have one.
             missing_photo_tasks = [
                 t["task"] for t in tasks_for_station
-                if not st.session_state.task_photos.get(task_key_for(station, t["task"]))
+                if results.get(task_key_for(station, t["task"]), {}).get("status") == "PASS"
+                and not st.session_state.task_photos.get(task_key_for(station, t["task"]))
             ]
 
             if missing_photo_tasks:
@@ -376,33 +556,58 @@ else:
                         # Upload every distinct photo once, in parallel (retries skip finished uploads)
                         all_photos = []
                         for t in tasks_for_station:
-                            photos = st.session_state.task_photos[task_key_for(station, t["task"])]
+                            photos = st.session_state.task_photos.get(task_key_for(station, t["task"])) or []
                             all_photos.extend(photos if isinstance(photos, list) else [photos])
                         url_by_hash = upload_photos(all_photos, st.session_state.uploaded_urls)
 
                         # One insert for the whole checkout: all-or-nothing, so a retry can't duplicate rows
                         rows = []
                         for t in tasks_for_station:
-                            photos = st.session_state.task_photos[task_key_for(station, t["task"])]
+                            task_key = task_key_for(station, t["task"])
+                            res = results[task_key]
+                            photos = st.session_state.task_photos.get(task_key) or []
                             photos = photos if isinstance(photos, list) else [photos]
+                            if res.get("status") == "NEEDS_REVIEW":
+                                note = (res.get("reason") or "Flagged by closer").strip()[:200]
+                                row_status = f"NEEDS_REVIEW: {note}"
+                            else:
+                                row_status = "APPROVED"
                             rows.append({
                                 "timestamp": current_time,
                                 "employee_name": employee_name.strip(),
                                 "station": f"{station} - {t['task']}",
                                 "image_url": json.dumps([url_by_hash[photo_hash(p)] for p in photos]),
-                                "status": "APPROVED"
+                                "status": row_status,
                             })
                         supabase.table("closing_logs").insert(rows).execute()
 
+                        st.session_state.logged_at = current_time
                         st.session_state.submission_complete = True
                         st.rerun()
                     except Exception as e:
                         st.error(f"Upload error: {str(e)[:150]}...")
                         st.button("🔄 Retry Upload", type="primary", width="stretch")
         else:
-            st.success("🎉 All duties passed and logged successfully!")
+            logged_at = st.session_state.logged_at or ""
+            if flagged_tasks:
+                st.success(
+                    f"🎉 Checkout logged for **{station}** ({employee_name.strip()}) at {logged_at} — "
+                    f"{len(passed_tasks)} passed, {len(flagged_tasks)} flagged for manager review."
+                )
+            else:
+                st.success(f"🎉 All duties passed and logged successfully! ({station} — {employee_name.strip()} — {logged_at})")
             st.balloons()
 
-            if st.button("Close Shift & Restart"):
+            if flagged_tasks:
+                with st.expander(f"🚩 {len(flagged_tasks)} Flagged for Manager Review", expanded=True):
+                    for task_dict, res in flagged_tasks:
+                        st.warning(f"🚩 **{task_dict['task']}** — {res['reason']}")
+
+            if passed_tasks:
+                with st.expander(f"✅ {len(passed_tasks)} Passed Tasks", expanded=False):
+                    for task_dict, res in passed_tasks:
+                        st.markdown(f"- ✅ **{task_dict['task']}** — {res['reason']}")
+
+            if st.button("Close Shift & Restart", type="primary", width="stretch"):
                 reset_station_state()
                 st.rerun()

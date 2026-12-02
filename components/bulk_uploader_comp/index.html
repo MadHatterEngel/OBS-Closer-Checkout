@@ -2,49 +2,106 @@
 <html>
 <head>
   <style>
+    * {
+      box-sizing: border-box;
+    }
     body {
-      font-family: 'Inter', sans-serif;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       margin: 0;
-      padding: 0;
+      padding: 4px 0;
       background-color: transparent;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
     }
+    .btn-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      width: 100%;
+      max-width: 420px;
+    }
     .upload-btn {
+      display: block;
       background-color: #E2231A; /* Outback Red */
       color: white;
-      padding: 12px 24px;
+      padding: 13px 20px;
       font-size: 16px;
-      font-weight: 600;
+      font-weight: 700;
       border: none;
-      border-radius: 6px;
+      border-radius: 8px;
       cursor: pointer;
       width: 100%;
-      max-width: 400px;
       text-align: center;
-      box-shadow: 0px 2px 4px rgba(0,0,0,0.1);
-      transition: background-color 0.2s;
+      box-shadow: 0px 2px 4px rgba(0,0,0,0.12);
+      transition: background-color 0.2s, opacity 0.2s;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
     }
     .upload-btn:hover {
       background-color: #C11B13;
     }
-    #file-input {
+    .upload-btn.secondary {
+      background-color: #2D2A28;
+      color: #FFFFFF;
+    }
+    .upload-btn.secondary:hover {
+      background-color: #1A1817;
+    }
+    .upload-btn.disabled {
+      opacity: 0.55;
+      pointer-events: none;
+      cursor: wait;
+    }
+    .hidden {
+      display: none !important;
+    }
+    input[type="file"] {
       display: none;
     }
-    #status {
+    #progress-wrap {
+      width: 100%;
+      max-width: 420px;
+      height: 8px;
+      background-color: #E5E5E5;
+      border-radius: 999px;
+      overflow: hidden;
       margin-top: 10px;
+      display: none;
+    }
+    #progress-bar {
+      height: 100%;
+      width: 0%;
+      background-color: #E2231A;
+      transition: width 0.15s ease-out;
+    }
+    #status {
+      margin-top: 8px;
       font-size: 14px;
-      color: #666;
+      font-weight: 500;
+      color: #444;
+      text-align: center;
+      max-width: 420px;
+      line-height: 1.35;
+    }
+    #status.error {
+      color: #C11B13;
     }
   </style>
 </head>
 <body>
-  <label for="file-input" class="upload-btn">
-    📁 Select Multiple Photos
-  </label>
+  <div class="btn-stack">
+    <label for="camera-input" id="camera-btn" class="upload-btn hidden">
+      📷 Snap Photo Now
+    </label>
+    <label for="file-input" id="gallery-btn" class="upload-btn">
+      📁 Select Multiple Photos
+    </label>
+  </div>
+  <input type="file" id="camera-input" accept="image/*" capture="environment" />
   <input type="file" id="file-input" multiple accept="image/*" />
+  <div id="progress-wrap"><div id="progress-bar"></div></div>
   <div id="status"></div>
 
   <script>
@@ -56,34 +113,75 @@
         window.parent.postMessage(outData, "*");
     }
 
+    const cameraBtn = document.getElementById('camera-btn');
+    const galleryBtn = document.getElementById('gallery-btn');
+    const cameraInput = document.getElementById('camera-input');
     const fileInput = document.getElementById('file-input');
+    const progressWrap = document.getElementById('progress-wrap');
+    const progressBar = document.getElementById('progress-bar');
     const statusDiv = document.getElementById('status');
 
-    fileInput.addEventListener('change', async (event) => {
-        const files = event.target.files;
-        if (files.length === 0) return;
+    let isProcessing = false;
+    let maxFiles = 25;
 
-        statusDiv.innerText = `Processing ${files.length} photos... please wait.`;
-        sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: Math.max(document.body.scrollHeight + 50, 100)});
+    function sendHeight() {
+        const h = Math.max(document.body.scrollHeight + 16, 68);
+        sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: h});
+    }
 
-        const compressedImages = [];
-        const errors = [];
+    function setBusy(busy) {
+        isProcessing = busy;
+        cameraBtn.classList.toggle('disabled', busy);
+        galleryBtn.classList.toggle('disabled', busy);
+        cameraInput.disabled = busy;
+        fileInput.disabled = busy;
+    }
+
+    function updateProgress(done, total, text) {
+        progressWrap.style.display = 'block';
+        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+        progressBar.style.width = `${pct}%`;
+        statusDiv.classList.remove('error');
+        statusDiv.innerText = text;
+        sendHeight();
+    }
+
+    async function handleFiles(inputEl) {
+        if (isProcessing) return;
+        const files = inputEl.files;
+        if (!files || files.length === 0) return;
+
+        setBusy(true);
+
+        // Cap batch size so selecting an entire camera roll won't crash mobile Chrome.
+        const totalSelected = files.length;
+        const count = Math.min(totalSelected, maxFiles);
+        const trimmedNotice = totalSelected > maxFiles
+            ? ` (capped at ${maxFiles} photos)`
+            : '';
 
         // CRITICAL FIX: Create object URLs synchronously right now before any awaits happen.
         // Android Chrome aggressive memory management often garbage collects or loses access to raw File descriptors
         // if they are left lingering in an array while other intensive async tasks (like canvas encoding) run in a loop.
         const fileUrls = [];
-        for (let i = 0; i < files.length; i++) {
+        for (let i = 0; i < count; i++) {
             fileUrls.push(URL.createObjectURL(files[i]));
         }
         // Allow re-selecting the same file later (otherwise no 'change' event fires).
         // Object URLs are already created, so clearing the input is safe.
-        fileInput.value = '';
+        inputEl.value = '';
+
+        updateProgress(0, count, `Preparing ${count} photo${count === 1 ? '' : 's'}${trimmedNotice}...`);
+        // Yield a frame so the progress bar paints immediately on mobile before heavy canvas work.
+        await new Promise((r) => setTimeout(r, 16));
+
+        const compressedImages = [];
+        const errors = [];
 
         for (let i = 0; i < fileUrls.length; i++) {
             const objectUrl = fileUrls[i];
+            updateProgress(i, count, `Compressing photo ${i + 1} of ${count}${trimmedNotice}...`);
 
-            // Convert to base64 via canvas compression
             try {
                 const base64Data = await compressImage(objectUrl);
                 if (base64Data) {
@@ -96,24 +194,36 @@
                 // Always clean up memory
                 URL.revokeObjectURL(objectUrl);
             }
+
+            updateProgress(i + 1, count, `Compressed ${i + 1} of ${count}${trimmedNotice}...`);
+            await new Promise((r) => setTimeout(r, 0));
         }
 
         if (compressedImages.length === 0) {
+            progressWrap.style.display = 'none';
             let errorMsg = "Failed to process photos. Please try again.";
             if (errors.length > 0) {
-                errorMsg += `
-Error details: ${errors.join(', ')}`;
+                errorMsg += `\nError details: ${errors.join(', ')}`;
             }
+            statusDiv.classList.add('error');
             statusDiv.innerText = errorMsg;
-            sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: Math.max(document.body.scrollHeight + 50, 100)});
+            setBusy(false);
+            sendHeight();
             return;
         }
 
-        statusDiv.innerText = `Successfully processed ${compressedImages.length} photos!`;
+        updateProgress(
+            count,
+            count,
+            `Ready! Sending ${compressedImages.length} photo${compressedImages.length === 1 ? '' : 's'}...`
+        );
 
-        // Send array of base64 strings back to python
+        // Send array of base64 strings back to python (component will remount fresh via nonce)
         sendMessageToStreamlitClient("streamlit:setComponentValue", {value: compressedImages});
-    });
+    }
+
+    fileInput.addEventListener('change', () => handleFiles(fileInput));
+    cameraInput.addEventListener('change', () => handleFiles(cameraInput));
 
     // Output tuning: smaller payloads upload and analyse faster with no visible quality
     // loss for cleaning-compliance photos.
@@ -183,15 +293,27 @@ Error details: ${errors.join(', ')}`;
         });
     }
 
-    function sendHeight() {
-        sendMessageToStreamlitClient("streamlit:setFrameHeight", {height: Math.max(document.body.scrollHeight + 30, 100)});
-    }
-
     // Initialize component
     sendMessageToStreamlitClient("streamlit:componentReady", {apiVersion: 1});
 
     window.addEventListener("message", function(event) {
         if (event.data && event.data.type === "streamlit:render") {
+            const args = event.data.args || {};
+            const showCamera = Boolean(args.show_camera);
+            if (args.gallery_label) galleryBtn.innerText = args.gallery_label;
+            if (args.camera_label) cameraBtn.innerText = args.camera_label;
+            if (typeof args.max_files === 'number' && args.max_files > 0) {
+                maxFiles = args.max_files;
+            }
+
+            if (showCamera) {
+                cameraBtn.classList.remove('hidden');
+                galleryBtn.classList.add('secondary');
+            } else {
+                cameraBtn.classList.add('hidden');
+                galleryBtn.classList.remove('secondary');
+            }
+
             sendHeight();
         }
     });
