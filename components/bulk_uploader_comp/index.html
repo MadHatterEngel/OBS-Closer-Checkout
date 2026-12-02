@@ -133,8 +133,6 @@
         isProcessing = busy;
         cameraBtn.classList.toggle('disabled', busy);
         galleryBtn.classList.toggle('disabled', busy);
-        cameraInput.disabled = busy;
-        fileInput.disabled = busy;
     }
 
     function updateProgress(done, total, text) {
@@ -160,50 +158,56 @@
             ? ` (capped at ${maxFiles} photos)`
             : '';
 
-        // CRITICAL FIX: Create object URLs synchronously right now before any awaits happen.
-        // Android Chrome aggressive memory management often garbage collects or loses access to raw File descriptors
-        // if they are left lingering in an array while other intensive async tasks (like canvas encoding) run in a loop.
-        const fileUrls = [];
+        // CRITICAL FOR ANDROID CHROME:
+        // 1) Snapshot File references AND create ObjectURLs synchronously before any awaits.
+        // 2) Do NOT clear inputEl.value until AFTER all photos finish compressing — clearing
+        //    a file input early on Android Chrome revokes its underlying content:// handles
+        //    and causes every image decode to fail.
+        const fileEntries = [];
         for (let i = 0; i < count; i++) {
-            fileUrls.push(URL.createObjectURL(files[i]));
+            const file = files[i];
+            fileEntries.push({
+                file,
+                objectUrl: URL.createObjectURL(file),
+            });
         }
-        // Allow re-selecting the same file later (otherwise no 'change' event fires).
-        // Object URLs are already created, so clearing the input is safe.
-        inputEl.value = '';
-
-        updateProgress(0, count, `Preparing ${count} photo${count === 1 ? '' : 's'}${trimmedNotice}...`);
-        // Yield a frame so the progress bar paints immediately on mobile before heavy canvas work.
-        await new Promise((r) => setTimeout(r, 16));
 
         const compressedImages = [];
         const errors = [];
 
-        for (let i = 0; i < fileUrls.length; i++) {
-            const objectUrl = fileUrls[i];
-            updateProgress(i, count, `Compressing photo ${i + 1} of ${count}${trimmedNotice}...`);
+        try {
+            updateProgress(0, count, `Preparing ${count} photo${count === 1 ? '' : 's'}${trimmedNotice}...`);
 
-            try {
-                const base64Data = await compressImage(objectUrl);
-                if (base64Data) {
-                    compressedImages.push(base64Data);
+            for (let i = 0; i < fileEntries.length; i++) {
+                const { file, objectUrl } = fileEntries[i];
+                updateProgress(i, count, `Compressing photo ${i + 1} of ${count}${trimmedNotice}...`);
+
+                try {
+                    const base64Data = await compressImage(file, objectUrl);
+                    if (base64Data) {
+                        compressedImages.push(base64Data);
+                    }
+                } catch (err) {
+                    console.error("Error compressing image:", err);
+                    errors.push(err.message || err.toString());
+                } finally {
+                    // Always clean up memory
+                    URL.revokeObjectURL(objectUrl);
                 }
-            } catch (err) {
-                console.error("Error compressing image:", err);
-                errors.push(err.message || err.toString());
-            } finally {
-                // Always clean up memory
-                URL.revokeObjectURL(objectUrl);
-            }
 
-            updateProgress(i + 1, count, `Compressed ${i + 1} of ${count}${trimmedNotice}...`);
-            await new Promise((r) => setTimeout(r, 0));
+                updateProgress(i + 1, count, `Compressed ${i + 1} of ${count}${trimmedNotice}...`);
+            }
+        } finally {
+            // Safe to clear now that all files have been read; allows re-picking the same file on retry.
+            inputEl.value = '';
         }
 
         if (compressedImages.length === 0) {
             progressWrap.style.display = 'none';
             let errorMsg = "Failed to process photos. Please try again.";
             if (errors.length > 0) {
-                errorMsg += `\nError details: ${errors.join(', ')}`;
+                const uniqueErrors = Array.from(new Set(errors));
+                errorMsg += `\nError details: ${uniqueErrors.join('; ')}`;
             }
             statusDiv.classList.add('error');
             statusDiv.innerText = errorMsg;
@@ -254,26 +258,39 @@
         return dataUrl;
     }
 
-    async function compressImage(objectUrl) {
-        // Try createImageBitmap first (more memory efficient)
+    async function compressImage(file, objectUrl) {
+        let bitmapError = null;
+
+        // 1) Try createImageBitmap directly on the File (lowest memory, no extra fetch)
         if ('createImageBitmap' in window) {
             try {
-                // Fetch the blob from the Object URL so createImageBitmap can use it
-                const response = await fetch(objectUrl);
-                const blob = await response.blob();
-                const bitmap = await createImageBitmap(blob);
+                const bitmap = await createImageBitmap(file);
                 try {
                     return encodeJpeg(bitmap, bitmap.width, bitmap.height);
                 } finally {
                     bitmap.close();
                 }
-            } catch (e) {
-                console.warn("createImageBitmap failed, falling back to Image object", e);
-                // Fall back to Image object
+            } catch (e1) {
+                bitmapError = e1;
+                console.warn("createImageBitmap(file) failed, trying fetch(objectUrl)", e1);
+                // 2) Fallback: fetch blob via Object URL and decode with createImageBitmap
+                try {
+                    const response = await fetch(objectUrl);
+                    const blob = await response.blob();
+                    const bitmap = await createImageBitmap(blob);
+                    try {
+                        return encodeJpeg(bitmap, bitmap.width, bitmap.height);
+                    } finally {
+                        bitmap.close();
+                    }
+                } catch (e2) {
+                    bitmapError = e2;
+                    console.warn("createImageBitmap(blob) failed, falling back to Image object", e2);
+                }
             }
         }
 
-        // Fallback to Image object
+        // 3) Fallback to Image object
         return new Promise((resolve, reject) => {
             const img = new Image();
 
@@ -286,7 +303,8 @@
             };
 
             img.onerror = () => {
-                reject(new Error("Failed to load image into memory: Image decoding failed"));
+                const detail = bitmapError ? ` (${bitmapError.message || bitmapError})` : '';
+                reject(new Error(`Image decoding failed${detail}`));
             };
 
             img.src = objectUrl;

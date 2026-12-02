@@ -106,7 +106,7 @@ def apply_custom_css():
 
         /* Top Navigation/Header Bar Fixes */
         header[data-testid="stHeader"] {{
-            background: transparent !important;
+            background-color: #FAFAF8 !important;
         }}
 
         /* Warning/Error Banners (Modern flat styles) */
@@ -130,7 +130,7 @@ def apply_custom_css():
             display: block;
             margin-left: auto;
             margin-right: auto;
-            margin-bottom: 10px; margin-top: -30px;
+            margin-bottom: 10px; margin-top: 0px;
         }}
 
         /* Tabs styling */
@@ -159,7 +159,7 @@ def apply_mobile_tweaks():
     <style>
     /* Force Streamlit main container to be wider and have less padding on mobile */
     .block-container {
-        padding-top: 1rem !important;
+        padding-top: 3rem !important;
         padding-bottom: 1rem !important;
         padding-left: 1rem !important;
         padding-right: 1rem !important;
