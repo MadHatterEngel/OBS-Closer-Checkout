@@ -80,7 +80,7 @@ def render_photo_review(photo_list, remove_key_prefix, expander_label):
         for idx, b_bytes in enumerate(photo_list):
             with cols[idx % 5]:
                 st.image(b_bytes, width="stretch")
-                if st.button("❌", key=f"{remove_key_prefix}_{idx}", help="Remove", width="stretch"):
+                if st.button("❌", key=f"{remove_key_prefix}_{idx}", help="Remove", type="tertiary", width="stretch"):
                     idx_to_remove = idx
         if idx_to_remove is not None:
             photo_list.pop(idx_to_remove)
@@ -174,14 +174,15 @@ if not work_in_progress:
             reset_station_state()
             st.rerun()
 else:
-    col_info, col_reset = st.columns([3, 2])
-    with col_info:
-        display_name = st.session_state.employee_name.strip() or "Name required"
-        st.markdown(f"🧑‍🍳 **{display_name}** &nbsp;•&nbsp; 📍 **{st.session_state.current_station}**")
-    with col_reset:
-        if not st.session_state.submission_complete:
-            if st.button("🔄 Switch Station / Start Over", width="stretch"):
-                st.session_state.confirm_reset = True
+    with st.container(key="session_bar"):
+        col_info, col_reset = st.columns([3, 2])
+        with col_info:
+            display_name = st.session_state.employee_name.strip() or "Name required"
+            st.markdown(f"🧑‍🍳 **{display_name}** &nbsp;•&nbsp; 📍 **{st.session_state.current_station}**")
+        with col_reset:
+            if not st.session_state.submission_complete:
+                if st.button("🔄 Switch Station / Start Over", width="stretch"):
+                    st.session_state.confirm_reset = True
 
     # Safety net: if photos exist before a name was entered, keep the name box accessible.
     if not st.session_state.employee_name.strip():
@@ -293,7 +294,7 @@ if st.session_state.verification_results is None:
         if st.session_state.submission_bytes_list:
             st.success(f"✅ {len(st.session_state.submission_bytes_list)} photos ready")
 
-            if st.button("🗑️ Clear All Photos", width="stretch"):
+            if st.button("🗑️ Clear All Photos", type="tertiary", width="stretch"):
                 st.session_state.submission_bytes_list = []
                 st.session_state.uploader_nonce += 1
                 st.session_state.last_uploader_val = None
@@ -379,12 +380,13 @@ else:
             ref_urls_by_key = {}
 
         st.markdown("### ❗ Needs Retake / Attention")
-        for task_dict, res in needs_attention:
+        for idx, (task_dict, res) in enumerate(needs_attention):
             task = task_dict["task"]
             display_task = f"**{task}** ({task_dict['day_of_week']} Deep Clean)" if task_dict.get("day_of_week") else f"**{task}**"
             task_key = task_key_for(station, task)
+            card_variant = "warn" if res.get("status") == "ERROR" else "fail"
 
-            with st.container():
+            with st.container(key=f"task_card_{card_variant}_{idx}"):
                 st.markdown(display_task)
                 if task_dict.get("details"):
                     with st.expander("ℹ️ Task Details", expanded=False):
@@ -435,7 +437,7 @@ else:
                                 }
                                 st.rerun()
 
-            st.markdown("---")
+        st.markdown("---")
 
         # Retake uploader directly below the failed tasks (no scrolling past passed tasks)
         st.markdown("### 📸 Snap Retakes")

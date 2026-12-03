@@ -78,7 +78,7 @@ def test_strictness_dialog(task_key, current_strictness, ref_data, task_details=
         else:
             st.error("Failed to process test photo(s).")
 
-    if test_bytes_list and st.button("Run Test"):
+    if test_bytes_list and st.button("Run Test", type="primary"):
         # Determine which baseline to use
         baseline_bytes_list = []
         if ref_data and ref_data.get('photo_data'):
@@ -128,7 +128,7 @@ def ai_reference_dialog(task_key, current_strictness, ref_data):
         for idx, url in enumerate(st.session_state[state_key]):
             with cols[idx % len(cols)]:
                 st.image(url, width="stretch")
-                if st.button("❌ Remove", key=f"rm_ref_{task_key}_{idx}", width="stretch"):
+                if st.button("❌ Remove", key=f"rm_ref_{task_key}_{idx}", type="tertiary", width="stretch"):
                     st.session_state[state_key].pop(idx)
                     st.rerun()
 
@@ -447,7 +447,7 @@ with tab1:
         )
 
     with col_clear:
-        if st.button("🗑️ Clear All Logs", type="secondary", width="stretch"):
+        if st.button("🗑️ Clear All Logs", type="tertiary", width="stretch"):
             st.session_state.confirm_clear = True
 
     if st.session_state.get("confirm_clear", False):
@@ -550,7 +550,7 @@ with tab3:
                 task_id = task_dict.get('id', f"{station}_{i}")
 
                 if st.session_state.edit_task_id == task_id:
-                    with st.container():
+                    with st.container(key=f"edit_card_{task_id}"):
                         edit_desc = st.text_input("Edit Task Description", value=task, key=f"edit_desc_{task_id}")
                         current_day = task_dict.get('day_of_week', "None")
                         day_options = ["None", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -601,7 +601,7 @@ with tab3:
                             st.session_state.edit_task_id = task_id
                             st.rerun()
                     with col_del:
-                        if st.button("🗑️ Delete", key=f"del_task_{station}_{i}"):
+                        if st.button("🗑️ Delete", key=f"del_task_{station}_{i}", type="tertiary"):
                             try:
                                 supabase.table('station_tasks').delete().eq('id', task_id).execute()
                                 fetch_station_tasks.clear()
@@ -617,7 +617,7 @@ with tab3:
                 new_task_desc = st.text_input("New Task Description", placeholder="e.g., Sanitize countertops")
                 new_day = st.selectbox("Assign to specific Day (Optional)", ["None", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], key=f"day_{station}")
                 new_details = st.text_area("Task Details (Optional)", placeholder="List items here...")
-                submit_new_task = st.form_submit_button("➕ Add Task")
+                submit_new_task = st.form_submit_button("➕ Add Task", type="primary")
 
                 if submit_new_task:
                     if new_task_desc.strip():
@@ -655,7 +655,7 @@ with tab3:
 
             st.markdown("---")
             # Delete Entire Station
-            if st.button("🚨 Delete Entire Station", type="primary", key=f"del_station_{station}"):
+            if st.button("🚨 Delete Entire Station", type="tertiary", key=f"del_station_{station}"):
                 try:
                     supabase.table('station_tasks').delete().eq('station', station).execute()
                     fetch_station_tasks.clear()
@@ -669,7 +669,7 @@ with tab3:
     with st.form(key="create_station_form"):
         new_station_name = st.text_input("New Station Name", placeholder="e.g., Dining Room")
         new_station_task = st.text_input("Initial Task", placeholder="e.g., Wipe all tables")
-        submit_new_station = st.form_submit_button("Create Station")
+        submit_new_station = st.form_submit_button("Create Station", type="primary")
 
         if submit_new_station:
             if new_station_name.strip() and new_station_task.strip():
@@ -692,7 +692,7 @@ with tab3:
 
     with st.form(key="restore_defaults_form"):
         restore_pass_input = st.text_input("Enter Manager Access Code to confirm", type="password")
-        submit_restore = st.form_submit_button("Restore Default Tasks")
+        submit_restore = st.form_submit_button("Restore Default Tasks", type="tertiary")
 
         if submit_restore:
             manager_pass = st.secrets.get("MANAGER_PASSWORD", "manager123")
