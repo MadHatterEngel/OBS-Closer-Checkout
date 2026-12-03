@@ -261,6 +261,7 @@ def _build_bulk_results(response: BulkGrade, tasks_list: List[dict], station_nam
                 "status": STATUS_ERROR,
                 "reason": "The AI did not return a grade for this task.",
                 "feedback": "Tap Re-Verify to try again.",
+                "matched_photo_numbers": [],
             }
             continue
 
@@ -269,12 +270,14 @@ def _build_bulk_results(response: BulkGrade, tasks_list: List[dict], station_nam
             if 1 <= n <= len(pool) and (n - 1) not in photo_indexes:
                 photo_indexes.append(n - 1)
         photos = [pool[i] for i in photo_indexes]
+        matched_numbers = [i + 1 for i in photo_indexes]
 
         if grade.result == "PASS" and not photos:
             results[key] = {
                 "status": STATUS_FAIL,
                 "reason": "The AI marked this task as done but could not point to a photo that proves it.",
                 "feedback": "Take a clear photo showing the area for this task, then re-verify.",
+                "matched_photo_numbers": [],
             }
             continue
 
@@ -282,6 +285,7 @@ def _build_bulk_results(response: BulkGrade, tasks_list: List[dict], station_nam
             "status": STATUS_PASS if grade.result == "PASS" else STATUS_FAIL,
             "reason": grade.reason.strip() or "No reason given.",
             "feedback": _clean_feedback(grade.feedback),
+            "matched_photo_numbers": matched_numbers,
         }
         if photos:
             mapped[key] = photos
@@ -290,7 +294,15 @@ def _build_bulk_results(response: BulkGrade, tasks_list: List[dict], station_nam
 
 
 def _all_tasks_result(tasks_list, station_name, status, reason, feedback="") -> dict:
-    return {_task_key(station_name, t["task"]): {"status": status, "reason": reason, "feedback": feedback} for t in tasks_list}
+    return {
+        _task_key(station_name, t["task"]): {
+            "status": status,
+            "reason": reason,
+            "feedback": feedback,
+            "matched_photo_numbers": [],
+        }
+        for t in tasks_list
+    }
 
 
 def validate_bulk_photos_with_ai(tasks_list, station_name, references_dict, submission_bytes_list, prior_photos_by_task=None):
@@ -334,7 +346,12 @@ def validate_bulk_photos_with_ai(tasks_list, station_name, references_dict, subm
         if not api_key:
             if _skip_without_key_enabled():
                 results = _all_tasks_result(tasks_list, station_name, STATUS_PASS, "AI Verification skipped (AI_SKIP_WITHOUT_KEY is set and no API key found).")
-                mapped = {_task_key(station_name, t["task"]): [pool[i % len(pool)]] for i, t in enumerate(tasks_list)}
+                mapped = {}
+                for i, t in enumerate(tasks_list):
+                    key = _task_key(station_name, t["task"])
+                    p_idx = i % len(pool)
+                    mapped[key] = [pool[p_idx]]
+                    results[key]["matched_photo_numbers"] = [p_idx + 1]
                 return results, mapped
             return _all_tasks_result(tasks_list, station_name, STATUS_ERROR, "GEMINI_API_KEY is not configured, so photos cannot be verified.", "Contact your manager."), {}
 
@@ -379,7 +396,7 @@ Rules:
 - If a task has reference standard photo(s), strictly compare against ALL of them and also satisfy the task's Details. The employee's photo(s) MUST clearly show the exact same workspace, equipment, or area as the reference(s); otherwise FAIL. Look at what the reference actually shows must be clean or completed; do not rely on the task name alone.
 - If a task has no reference photo, use your best judgment from the task name, details and ordinary logic (e.g. if a mop bucket is left in the middle of a floor that should be clean, or there is visible debris, fail it).
 - Apply each task's own strictness instruction.
-- For every task, matched_photo_numbers lists the photo number(s) that show it (as labelled). It must be non-empty for a PASS."""
+- For every task, matched_photo_numbers lists the photo number(s) that show the task's equipment/area (as labelled). Include the photo number(s) even on a FAIL when the area IS visible in a photo (dirty/incomplete), and return an empty list [] ONLY when no photo shows that area. It must be non-empty for a PASS."""
 
         contents: list = [instructions]
         for i, b in enumerate(pool, 1):

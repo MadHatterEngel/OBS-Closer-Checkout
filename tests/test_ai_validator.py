@@ -106,7 +106,12 @@ def test_fail_keeps_feedback_and_matched_photos_for_later_retakes():
 
     results, mapped = _build_bulk_results(resp, TASKS, "Grill", [PHOTO_A])
 
-    assert results["Grill_Wipe prep table"] == {"status": "FAIL", "reason": "Dirty", "feedback": "Crumbs on left"}
+    assert results["Grill_Wipe prep table"] == {
+        "status": "FAIL",
+        "reason": "Dirty",
+        "feedback": "Crumbs on left",
+        "matched_photo_numbers": [1],
+    }
     assert mapped["Grill_Wipe prep table"] == [PHOTO_A]
 
 
@@ -281,3 +286,17 @@ def test_single_missing_api_key_is_error(monkeypatch):
     monkeypatch.setattr(av, "_skip_without_key_enabled", lambda: False)
 
     assert validate_photo_with_ai([REF_PHOTO], [PHOTO_A], 5)["status"] == "ERROR"
+
+
+def test_bulk_reports_matched_photo_numbers_on_pass_fail_and_missing(fake_gemini):
+    fake_gemini["response"] = av.BulkGrade(grades=[
+        av.TaskGrade(task_id=1, result="FAIL", reason="Still greasy", feedback="Wipe corner", matched_photo_numbers=[2, 1, 2]),
+        av.TaskGrade(task_id=2, result="FAIL", reason="Area not photographed", feedback="Take a photo", matched_photo_numbers=[]),
+    ])
+
+    results, mapped = validate_bulk_photos_with_ai(TASKS, "Grill", {}, [PHOTO_A, PHOTO_B])
+
+    assert results["Grill_Wipe prep table"]["matched_photo_numbers"] == [2, 1]
+    assert mapped["Grill_Wipe prep table"] == [PHOTO_B, PHOTO_A]
+    assert results["Grill_Empty trash"]["matched_photo_numbers"] == []
+    assert "Grill_Empty trash" not in mapped

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 0;
+      overflow: hidden;
+      background: transparent;
+    }
+  </style>
+</head>
+<body>
+  <script>
+    const STORAGE_KEY = "obs_closer_cook_name";
+    let hasSentInitial = false;
+
+    function sendMessageToStreamlitClient(type, data) {
+      const outData = Object.assign({
+        isStreamlitMessage: true,
+        type: type,
+      }, data);
+      window.parent.postMessage(outData, "*");
+    }
+
+    function readStoredName() {
+      try {
+        return (window.localStorage.getItem(STORAGE_KEY) || "").trim();
+      } catch (e) {
+        return "";
+      }
+    }
+
+    function writeStoredName(name) {
+      try {
+        if (name) {
+          window.localStorage.setItem(STORAGE_KEY, name);
+        }
+      } catch (e) {
+        // Ignore storage errors (private browsing / restricted storage)
+      }
+    }
+
+    window.addEventListener("message", function(event) {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      const saveName = typeof args.save_name === "string" ? args.save_name.trim() : "";
+
+      if (saveName) {
+        writeStoredName(saveName);
+        hasSentInitial = true;
+      } else if (!hasSentInitial) {
+        hasSentInitial = true;
+        const stored = readStoredName();
+        if (stored) {
+          sendMessageToStreamlitClient("streamlit:setComponentValue", {
+            value: stored,
+            dataType: "json",
+          });
+        }
+      }
+
+      sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: 0 });
+    });
+
+    sendMessageToStreamlitClient("streamlit:componentReady", { apiVersion: 1 });
+    sendMessageToStreamlitClient("streamlit:setFrameHeight", { height: 0 });
+  </script>
+</body>
+</html>

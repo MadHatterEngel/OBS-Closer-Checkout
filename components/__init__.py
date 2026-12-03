@@ -109,3 +109,15 @@ def bulk_uploader(
     if needs_ack_rerun:
         st.rerun()
     return photos
+
+
+_cook_memory_func = components.declare_component(
+    "cook_memory",
+    path=os.path.join(os.path.dirname(__file__), "cook_memory")
+)
+
+
+def cook_memory(save_name="", key="cook_memory"):
+    """Persist and recall the cook's last used name in browser localStorage."""
+    val = _cook_memory_func(save_name=(save_name or "").strip(), key=key, default=None)
+    return val.strip() if isinstance(val, str) and val.strip() else None

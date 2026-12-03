@@ -15,6 +15,8 @@ from storage_utils import (
     download_images,
     upload_photos,
     clear_reference_cache,
+    fetch_cook_roster,
+    save_cook_roster,
     photo_hash,
     normalize_image_bytes,
 )
@@ -530,6 +532,37 @@ with tab3:
     if 'edit_task_id' not in st.session_state:
         st.session_state.edit_task_id = None
 
+    current_roster = fetch_cook_roster()
+    roster_label = f"🧑‍🍳 Manage Cook Roster ({len(current_roster)} cook{'s' if len(current_roster) != 1 else ''})"
+    with st.expander(roster_label, expanded=False):
+        st.caption(
+            "Add your cooks (one per line or comma-separated) so they can tap their name from a dropdown "
+            "instead of typing every shift. Leave blank for a free-text box. Cooks can still pick 'Other' for new hires."
+        )
+        if st.session_state.get("roster_saved_msg"):
+            st.success(st.session_state.pop("roster_saved_msg"))
+
+        with st.form(key="cook_roster_form"):
+            roster_text = st.text_area(
+                "Cook Names (one per line)",
+                value="\n".join(current_roster),
+                height=160,
+                placeholder="Alex\nJordan\nMike",
+            )
+            submit_roster = st.form_submit_button("💾 Save Cook Roster", type="primary")
+            if submit_roster:
+                try:
+                    saved = save_cook_roster(roster_text)
+                    fetch_ai_references.clear()
+                    if saved:
+                        st.session_state.roster_saved_msg = f"✅ Saved {len(saved)} cook(s) to roster."
+                    else:
+                        st.session_state.roster_saved_msg = "✅ Cleared cook roster (Closer App will use free-text name input)."
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Failed to save cook roster: {e}")
+
+    st.markdown("---")
     st.markdown("Modify, add, or remove check-out stations and their specific tasks. Changes instantly reflect on the closer application.")
 
     # Reload fresh station tasks

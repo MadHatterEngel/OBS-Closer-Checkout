@@ -60,6 +60,9 @@ def env(monkeypatch):
         upload_calls=[],
         uploader_calls=[],
         ref_urls={},
+        roster=[],
+        remembered_name=None,
+        saved_names=[],
         responses=[],
     )
 
@@ -69,8 +72,14 @@ def env(monkeypatch):
         handles.uploader_calls.append(kwargs)
         return None
 
+    def fake_cook_memory(save_name="", key="cook_memory"):
+        if save_name:
+            handles.saved_names.append(save_name)
+        return handles.remembered_name
+
     components.bulk_uploader = fake_bulk_uploader
     components.clear_uploader_buffer = lambda key=None: None
+    components.cook_memory = fake_cook_memory
     monkeypatch.setitem(sys.modules, "components", components)
 
     import ai_validator
@@ -94,6 +103,7 @@ def env(monkeypatch):
     monkeypatch.setattr(ai_validator, "validate_bulk_photos_with_ai", fake_validate)
     monkeypatch.setattr(storage_utils, "fetch_reference_map", lambda keys: {})
     monkeypatch.setattr(storage_utils, "fetch_reference_urls", lambda keys: {k: handles.ref_urls.get(k, []) for k in keys})
+    monkeypatch.setattr(storage_utils, "fetch_cook_roster", lambda: list(handles.roster))
     monkeypatch.setattr(storage_utils, "upload_photos", fake_upload)
     monkeypatch.setattr(sys.modules["storage_utils"], "upload_photos", fake_upload)
     return handles
@@ -321,11 +331,105 @@ def test_process_requires_employee_name(env):
     assert env.validate_calls == []
 
 
-def test_clear_all_photos_button_empties_the_batch(env):
+def test_clear_all_photos_requires_two_step_confirmation(env):
     at = start([PHOTO_1, PHOTO_2])
     before = at.session_state["uploader_nonce"]
 
+    # First tap asks for confirmation and keeps photos intact
     button(at, "Clear All Photos").click().run()
+    assert at.session_state["submission_bytes_list"] == [PHOTO_1, PHOTO_2]
+    assert any("Remove all 2 staged photos" in w.value for w in at.warning)
+
+    # Canceling keeps photos intact
+    button(at, "Keep Photos").click().run()
+    assert at.session_state["submission_bytes_list"] == [PHOTO_1, PHOTO_2]
+
+    # Confirming wipes the batch and bumps the uploader nonce
+    button(at, "Clear All Photos").click().run()
+    button(at, "Yes, Clear All").click().run()
 
     assert at.session_state["submission_bytes_list"] == []
     assert at.session_state["uploader_nonce"] > before
+
+
+def test_cook_roster_dropdown_picks_name_and_allows_custom_other_name(env):
+    env.roster[:] = ["Alex", "Mike"]
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.run()
+    assert not at.exception
+
+    # Uploader stays locked behind the select prompt until a cook picks their name
+    assert any("Select your name" in i.value for i in at.info)
+
+    # Pick "Mike" from the roster dropdown -> saves to cook_memory and unlocks uploader
+    name_select = [s for s in at.selectbox if s.label == "Your Name"][0]
+    name_select.select("Mike").run()
+    assert not at.exception
+    assert at.session_state["employee_name"] == "Mike"
+    assert "Mike" in env.saved_names
+    assert env.uploader_calls  # uploader unlocked
+
+    # Switch to "Other" -> shows custom text input for a new hire
+    name_select = [s for s in at.selectbox if s.label == "Your Name"][0]
+    name_select.select("✏️ Other / Type my name...").run()
+    assert not at.exception
+    assert len(at.text_input) == 1
+    at.text_input[0].set_value("Jordan").run()
+    assert at.session_state["employee_name"] == "Jordan"
+    assert "Jordan" in env.saved_names
+
+
+def test_cook_memory_hydrates_saved_name_once_and_normalizes_roster_case(env):
+    env.roster[:] = ["Alex", "Mike"]
+    env.remembered_name = "mike"  # lowercase stored on phone
+
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.run()
+    assert not at.exception
+    assert at.session_state["employee_name"] == "Mike"
+    assert env.uploader_calls  # immediately unlocked without typing
+
+    # Switching cooks manually must NOT be clobbered by the old remembered name
+    name_select = [s for s in at.selectbox if s.label == "Your Name"][0]
+    name_select.select("Alex").run()
+    assert at.session_state["employee_name"] == "Alex"
+
+
+def test_name_query_param_prefills_cook_name(env):
+    env.roster[:] = ["Alex", "Mike"]
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.query_params["name"] = "alex"
+    at.run()
+    assert not at.exception
+    assert at.session_state["employee_name"] == "Alex"
+
+
+def test_failed_task_shows_matched_photo_vs_missing_photo_diagnosis(env):
+    env.responses.append((
+        {
+            KEY_A: {
+                "status": "FAIL",
+                "reason": "Grease still on table",
+                "feedback": "Wipe front left corner",
+                "matched_photo_numbers": [2],
+            },
+            KEY_B: {
+                "status": "FAIL",
+                "reason": "Trash area not visible",
+                "feedback": "Take a photo of the trash can",
+                "matched_photo_numbers": [],
+            },
+        },
+        {KEY_A: [PHOTO_2]},  # KEY_B has no matched photo
+    ))
+
+    at = start([PHOTO_1, PHOTO_2])
+    button(at, "Process & Verify").click().run()
+    assert not at.exception
+
+    markdown_text = "\n".join(m.value for m in at.markdown)
+    # Task A shows the exact photo number inspected AND offers the photo preview expander
+    assert "AI checked Photo #2" in markdown_text
+    assert any("View Photo AI Checked (1)" in e.label for e in at.expander)
+    # Task B tells the cook no photo matched the area (likely missed photographing it)
+    assert "No photo matched this area" in markdown_text

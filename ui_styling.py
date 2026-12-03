@@ -209,6 +209,25 @@ def apply_custom_css():
             border-radius: 8px !important;
         }
 
+        /* Failure diagnosis pill: distinguishes "AI saw Photo #X" vs "No photo matched" */
+        .photo-match-badge {
+            display: inline-block;
+            font-size: 0.84rem;
+            font-weight: 600;
+            line-height: 1.35;
+            padding: 5px 10px;
+            border-radius: 6px;
+            margin: 2px 0 6px 0;
+            background-color: #F3F2EE;
+            color: #2D2A28;
+            border: 1px solid #D8D4CC;
+        }
+        .photo-match-badge.missing {
+            background-color: #FEF3C7;
+            color: #92400E;
+            border-color: #F59E0B;
+        }
+
         /* Logo Styling */
         .mh-logo {
             max-width: 150px;

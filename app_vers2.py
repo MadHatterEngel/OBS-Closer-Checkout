@@ -7,9 +7,16 @@ from datetime import datetime
 import pytz
 from config import supabase, fetch_station_tasks
 from ai_validator import validate_bulk_photos_with_ai
-from storage_utils import fetch_reference_map, fetch_reference_urls, upload_photos, photo_hash, normalize_image_bytes
+from storage_utils import (
+    fetch_reference_map,
+    fetch_reference_urls,
+    fetch_cook_roster,
+    upload_photos,
+    photo_hash,
+    normalize_image_bytes,
+)
 from ui_styling import apply_custom_css, apply_mobile_tweaks
-from components import bulk_uploader, clear_uploader_buffer
+from components import bulk_uploader, clear_uploader_buffer, cook_memory
 
 apply_custom_css()
 apply_mobile_tweaks()
@@ -28,10 +35,24 @@ FLAG_PRESETS = [
     "Other",
 ]
 
+SELECT_NAME_PLACEHOLDER = "— Select your name —"
+OTHER_NAME_OPTION = "✏️ Other / Type my name..."
+
 
 def task_key_for(station_name, task_name):
     """Generate a consistent task key for state management."""
     return f"{station_name}_{task_name}"
+
+
+def match_roster_name(name, roster):
+    """Return the canonical roster spelling for `name` (case-insensitive), or None."""
+    target = (name or "").strip().lower()
+    if not target or not roster:
+        return None
+    for entry in roster:
+        if entry.lower() == target:
+            return entry
+    return None
 
 
 def resolve_station_from_query(station_names):
@@ -47,6 +68,97 @@ def resolve_station_from_query(station_names):
         return target
     lower_map = {name.lower(): name for name in station_names}
     return lower_map.get(target.lower())
+
+
+def resolve_name_from_query(roster):
+    """Read optional `?name=...` URL query parameter, normalizing to roster casing if matched."""
+    try:
+        raw = st.query_params.get("name")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    target = (raw[0] if isinstance(raw, list) else str(raw)).strip()
+    if not target:
+        return None
+    return match_roster_name(target, roster) or target
+
+
+def format_photo_match_summary(matched_photos, matched_numbers=None, is_retake=False):
+    """
+    Build a concise diagnosis pill telling the cook whether the AI saw specific photo(s)
+    or found no photo covering this task at all.
+    Returns `(variant, message)` where variant is `"missing"` or `"matched"`.
+    """
+    photos = matched_photos or []
+    if not photos:
+        return (
+            "missing",
+            "📷 No photo matched this area — you may have missed photographing this spot.",
+        )
+
+    nums = [n for n in (matched_numbers or []) if isinstance(n, int) and n > 0]
+    if nums and not is_retake:
+        if len(nums) == 1:
+            return ("matched", f"📸 AI checked Photo #{nums[0]}")
+        joined = ", ".join(f"#{n}" for n in nums)
+        return ("matched", f"📸 AI checked Photos {joined}")
+
+    if len(photos) == 1:
+        return ("matched", "📸 AI checked 1 matched photo")
+    return ("matched", f"📸 AI checked {len(photos)} matched photos")
+
+
+def sync_name_widgets(name, roster):
+    """Sync employee_name and the keyed name-picker widget state BEFORE widgets render."""
+    cleaned = (name or "").strip()
+    canonical = match_roster_name(cleaned, roster) or cleaned
+    st.session_state.employee_name = canonical
+    if roster:
+        if canonical and match_roster_name(canonical, roster):
+            st.session_state["name_picker_select"] = canonical
+            st.session_state.pop("name_picker_custom", None)
+        elif canonical:
+            st.session_state["name_picker_select"] = OTHER_NAME_OPTION
+            st.session_state["name_picker_custom"] = canonical
+        else:
+            st.session_state["name_picker_select"] = SELECT_NAME_PLACEHOLDER
+            st.session_state.pop("name_picker_custom", None)
+    else:
+        st.session_state["name_picker_text"] = canonical
+
+
+def render_name_picker(roster):
+    """Render a tap-to-pick roster dropdown (with custom-name escape hatch) or plain text input."""
+    if not roster:
+        if "name_picker_text" not in st.session_state:
+            st.session_state["name_picker_text"] = st.session_state.employee_name
+        return st.text_input(
+            "Your Name",
+            placeholder="Enter your name",
+            key="name_picker_text",
+        )
+
+    options = [SELECT_NAME_PLACEHOLDER, *roster, OTHER_NAME_OPTION]
+    if "name_picker_select" not in st.session_state or st.session_state["name_picker_select"] not in options:
+        sync_name_widgets(st.session_state.employee_name, roster)
+
+    choice = st.selectbox("Your Name", options, key="name_picker_select")
+    if choice == SELECT_NAME_PLACEHOLDER:
+        st.session_state.pop("name_picker_custom", None)
+        return ""
+    if choice == OTHER_NAME_OPTION:
+        if "name_picker_custom" not in st.session_state:
+            current = st.session_state.employee_name
+            st.session_state["name_picker_custom"] = "" if match_roster_name(current, roster) else current
+        return st.text_input(
+            "Enter Your Name",
+            placeholder="Type your name",
+            key="name_picker_custom",
+        )
+
+    st.session_state.pop("name_picker_custom", None)
+    return choice
 
 
 def decode_photos(b64_list, warning_text):
@@ -79,7 +191,7 @@ def render_photo_review(photo_list, remove_key_prefix, expander_label):
         cols = st.columns(5)
         for idx, b_bytes in enumerate(photo_list):
             with cols[idx % 5]:
-                st.image(b_bytes, width="stretch")
+                st.image(b_bytes, width="stretch", caption=f"Photo #{idx + 1}")
                 if st.button("❌", key=f"{remove_key_prefix}_{idx}", help="Remove", type="tertiary", width="stretch"):
                     idx_to_remove = idx
         if idx_to_remove is not None:
@@ -88,6 +200,7 @@ def render_photo_review(photo_list, remove_key_prefix, expander_label):
 
 
 STATION_TASKS = fetch_station_tasks()
+cook_roster = fetch_cook_roster()
 
 st.markdown("## 🥩 Closing Protocol")
 
@@ -101,7 +214,11 @@ station_names = list(STATION_TASKS.keys())
 if "current_station" not in st.session_state or st.session_state.current_station not in STATION_TASKS:
     st.session_state.current_station = resolve_station_from_query(station_names) or station_names[0]
 if "employee_name" not in st.session_state:
-    st.session_state.employee_name = ""
+    sync_name_widgets(resolve_name_from_query(cook_roster) or "", cook_roster)
+if "cook_memory_hydrated" not in st.session_state:
+    st.session_state.cook_memory_hydrated = bool(st.session_state.employee_name.strip())
+if "_pending_cook_name" in st.session_state:
+    sync_name_widgets(st.session_state.pop("_pending_cook_name"), cook_roster)
 if "task_photos" not in st.session_state:
     st.session_state.task_photos = {}
 if "verification_results" not in st.session_state:
@@ -114,6 +231,10 @@ if "logged_at" not in st.session_state:
     st.session_state.logged_at = None
 if "confirm_reset" not in st.session_state:
     st.session_state.confirm_reset = False
+if "confirm_clear_photos" not in st.session_state:
+    st.session_state.confirm_clear_photos = False
+if "retake_attempted" not in st.session_state:
+    st.session_state.retake_attempted = False
 if "submission_bytes_list" not in st.session_state:
     st.session_state.submission_bytes_list = []
 if "last_uploader_val" not in st.session_state:
@@ -142,6 +263,8 @@ def reset_station_state():
     st.session_state.submission_complete = False
     st.session_state.logged_at = None
     st.session_state.confirm_reset = False
+    st.session_state.confirm_clear_photos = False
+    st.session_state.retake_attempted = False
     st.session_state.submission_bytes_list = []
     st.session_state.last_uploader_val = None
     st.session_state.retake_bytes_list = []
@@ -158,11 +281,7 @@ work_in_progress = bool(st.session_state.submission_bytes_list or st.session_sta
 if not work_in_progress:
     col1, col2 = st.columns(2)
     with col1:
-        st.session_state.employee_name = st.text_input(
-            "Your Name",
-            value=st.session_state.employee_name,
-            placeholder="Enter your name",
-        )
+        st.session_state.employee_name = render_name_picker(cook_roster)
     with col2:
         selected_station = st.selectbox(
             "Station",
@@ -184,13 +303,9 @@ else:
                 if st.button("🔄 Switch Station / Start Over", width="stretch"):
                     st.session_state.confirm_reset = True
 
-    # Safety net: if photos exist before a name was entered, keep the name box accessible.
+    # Safety net: if photos exist before a name was entered, keep the name picker accessible.
     if not st.session_state.employee_name.strip():
-        st.session_state.employee_name = st.text_input(
-            "Your Name",
-            value=st.session_state.employee_name,
-            placeholder="Enter your name",
-        )
+        st.session_state.employee_name = render_name_picker(cook_roster)
 
     if st.session_state.confirm_reset:
         st.warning("⚠️ Discard your current photos and start over?")
@@ -269,7 +384,12 @@ if st.session_state.verification_results is None:
     st.markdown("### 2. Upload & Process")
 
     if not employee_name.strip() and not st.session_state.submission_bytes_list:
-        st.info("👆 Enter your name above to unlock photo upload.")
+        prompt_msg = (
+            "👆 Select your name above to unlock photo upload."
+            if cook_roster
+            else "👆 Enter your name above to unlock photo upload."
+        )
+        st.info(prompt_msg)
     else:
         # Custom bulk uploader component (client-side compression for Android)
         main_uploader_key = f"bulk_uploader_comp_{st.session_state.uploader_nonce}"
@@ -287,20 +407,37 @@ if st.session_state.verification_results is None:
             )
             # Remount the component so it starts empty and can't re-emit this batch
             clear_uploader_buffer(main_uploader_key)
+            st.session_state.confirm_clear_photos = False
             st.session_state.uploader_nonce += 1
             st.session_state.last_uploader_val = None
             st.rerun()
 
         if st.session_state.submission_bytes_list:
-            st.success(f"✅ {len(st.session_state.submission_bytes_list)} photos ready")
+            photo_count = len(st.session_state.submission_bytes_list)
+            st.success(f"✅ {photo_count} photo{'s' if photo_count != 1 else ''} ready")
 
-            if st.button("🗑️ Clear All Photos", type="tertiary", width="stretch"):
-                st.session_state.submission_bytes_list = []
-                st.session_state.uploader_nonce += 1
-                st.session_state.last_uploader_val = None
-                st.rerun()
+            if not st.session_state.confirm_clear_photos:
+                if st.button("🗑️ Clear All Photos", type="tertiary", width="stretch"):
+                    st.session_state.confirm_clear_photos = True
+                    st.rerun()
+            else:
+                st.warning(f"⚠️ Remove all {photo_count} staged photo{'s' if photo_count != 1 else ''}?")
+                c_clear_yes, c_clear_no = st.columns(2)
+                with c_clear_yes:
+                    if st.button("Yes, Clear All", type="primary", width="stretch"):
+                        st.session_state.submission_bytes_list = []
+                        st.session_state.confirm_clear_photos = False
+                        st.session_state.uploader_nonce += 1
+                        st.session_state.last_uploader_val = None
+                        st.rerun()
+                with c_clear_no:
+                    if st.button("Keep Photos", width="stretch"):
+                        st.session_state.confirm_clear_photos = False
+                        st.rerun()
 
             render_photo_review(st.session_state.submission_bytes_list, "remove_thumb", "🔍 Review & Edit Photos")
+        else:
+            st.session_state.confirm_clear_photos = False
 
         if st.button(
             "🤖 Process & Verify Station",
@@ -393,9 +530,31 @@ else:
                         st.write(task_dict["details"])
 
                 if res["status"] == "FAIL":
+                    matched_photos = st.session_state.task_photos.get(task_key) or []
+                    if not isinstance(matched_photos, list):
+                        matched_photos = [matched_photos]
+                    matched_nums = res.get("matched_photo_numbers") or []
+                    match_variant, match_text = format_photo_match_summary(
+                        matched_photos,
+                        matched_nums,
+                        is_retake=st.session_state.retake_attempted,
+                    )
+                    badge_cls = "photo-match-badge missing" if match_variant == "missing" else "photo-match-badge"
+                    st.markdown(f'<div class="{badge_cls}">{match_text}</div>', unsafe_allow_html=True)
+
                     st.error(f"❌ FAILED: {res['reason']}")
                     if res.get("feedback"):
                         st.warning(f"🔍 AI Feedback: {res['feedback']}")
+
+                    if matched_photos:
+                        photo_noun = "Photo" if len(matched_photos) == 1 else "Photos"
+                        with st.expander(f"🖼️ View {photo_noun} AI Checked ({len(matched_photos)})", expanded=False):
+                            for i, photo_bytes in enumerate(matched_photos):
+                                if matched_nums and i < len(matched_nums) and not st.session_state.retake_attempted:
+                                    cap = f"Photo #{matched_nums[i]}"
+                                else:
+                                    cap = f"Matched Photo {i + 1}" if len(matched_photos) > 1 else "Matched Photo"
+                                st.image(photo_bytes, width="stretch", caption=cap)
                 elif res["status"] == "ERROR":
                     st.warning(f"⚠️ COULD NOT VERIFY: {res['reason']}")
                 elif res["status"] == "RETAKEN":
@@ -510,8 +669,12 @@ else:
 
                         for task_key, result in results_subset.items():
                             st.session_state.verification_results[task_key] = result
+                            if task_key in mapped_photos:
+                                st.session_state.task_photos[task_key] = mapped_photos[task_key]
+                            elif result.get("status") != "ERROR":
+                                st.session_state.task_photos.pop(task_key, None)
 
-                        st.session_state.task_photos.update(mapped_photos)
+                        st.session_state.retake_attempted = True
 
                         # Clear retake queue after verification
                         st.session_state.retake_bytes_list = []
@@ -618,3 +781,12 @@ else:
             if st.button("Close Shift & Restart", type="primary", width="stretch"):
                 reset_station_state()
                 st.rerun()
+
+# Persist/recall the cook's name privately on their phone via browser localStorage
+remembered_name = cook_memory(save_name=st.session_state.employee_name.strip(), key="cook_memory")
+if st.session_state.employee_name.strip():
+    st.session_state.cook_memory_hydrated = True
+elif remembered_name and not st.session_state.cook_memory_hydrated:
+    st.session_state._pending_cook_name = remembered_name
+    st.session_state.cook_memory_hydrated = True
+    st.rerun()

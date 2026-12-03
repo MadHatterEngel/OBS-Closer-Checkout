@@ -263,3 +263,98 @@ def upload_photos(photos: Iterable[bytes], url_cache: Optional[Dict[str, str]] =
     if errors:
         raise UploadError(f"{len(errors)} of {len(todo)} photo upload(s) failed: {str(errors[0])[:100]}")
     return cache
+
+
+# ---------------------------------------------------------------------------
+# Cook roster (stored in existing ai_references table under a reserved key
+# so no manual database schema migration is required)
+# ---------------------------------------------------------------------------
+ROSTER_CONFIG_KEY = "__APP_CONFIG_COOK_ROSTER__"
+
+
+def parse_cook_roster(raw_value) -> List[str]:
+    """
+    Normalise a cook roster from a JSON array string, a newline/comma-separated string,
+    or a Python iterable into a sorted, case-insensitively deduplicated list of names.
+    """
+    if raw_value is None:
+        return []
+
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text or text == "None":
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                candidates = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                candidates = []
+        else:
+            candidates = [part for line in text.splitlines() for part in line.split(",")]
+    elif isinstance(raw_value, Iterable):
+        candidates = list(raw_value)
+    else:
+        return []
+
+    seen_lower = set()
+    cleaned: List[str] = []
+    for item in candidates:
+        if not isinstance(item, str):
+            continue
+        name = " ".join(item.split()).strip()
+        if not name:
+            continue
+        lower = name.lower()
+        if lower not in seen_lower:
+            seen_lower.add(lower)
+            cleaned.append(name)
+
+    cleaned.sort(key=str.lower)
+    return cleaned
+
+
+@st.cache_data(ttl=REFERENCE_ROWS_TTL_SECONDS, show_spinner=False)
+def fetch_cook_roster() -> List[str]:
+    """Return the manager-configured cook roster, or [] if none is set or DB is unreachable."""
+    try:
+        response = (
+            _supabase()
+            .table("ai_references")
+            .select("task_key, photo_data")
+            .eq("task_key", ROSTER_CONFIG_KEY)
+            .execute()
+        )
+        rows = response.data or []
+        match = next((r for r in rows if r.get("task_key") == ROSTER_CONFIG_KEY), None)
+        return parse_cook_roster(match.get("photo_data")) if match else []
+    except Exception:
+        return []
+
+
+def clear_cook_roster_cache() -> None:
+    """Clear the cached cook roster so changes appear immediately."""
+    fetch_cook_roster.clear()
+
+
+def save_cook_roster(names) -> List[str]:
+    """Persist the normalized cook roster in `ai_references` and return the saved list."""
+    cleaned = parse_cook_roster(names)
+    payload = json.dumps(cleaned)
+    client = _supabase()
+
+    existing = (
+        client.table("ai_references")
+        .select("task_key")
+        .eq("task_key", ROSTER_CONFIG_KEY)
+        .execute()
+    )
+    has_row = any(r.get("task_key") == ROSTER_CONFIG_KEY for r in (existing.data or []))
+
+    if has_row:
+        client.table("ai_references").update({"photo_data": payload, "strictness": 1}).eq("task_key", ROSTER_CONFIG_KEY).execute()
+    else:
+        client.table("ai_references").insert({"task_key": ROSTER_CONFIG_KEY, "photo_data": payload, "strictness": 1}).execute()
+
+    clear_cook_roster_cache()
+    return cleaned

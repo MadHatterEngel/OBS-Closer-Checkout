@@ -221,3 +221,78 @@ def test_normalize_rejects_empty_or_invalid_bytes():
         su.normalize_image_bytes(b"")
     with pytest.raises(Exception):
         su.normalize_image_bytes(b"not an image at all")
+
+
+# ---------------------------------------------------------------------------
+# Cook roster helpers
+# ---------------------------------------------------------------------------
+def test_parse_cook_roster_dedupes_trims_and_sorts():
+    assert su.parse_cook_roster(None) == []
+    assert su.parse_cook_roster("") == []
+    assert su.parse_cook_roster('["Mike", "alex", "MIKE", "  Jordan  R "]') == ["alex", "Jordan R", "Mike"]
+    assert su.parse_cook_roster("Mike\nAlex, mike\n\nSam ") == ["Alex", "Mike", "Sam"]
+    assert su.parse_cook_roster(["  Zoe ", "Ben", "ben"]) == ["Ben", "Zoe"]
+
+
+def test_fetch_and_save_cook_roster_uses_reserved_key(monkeypatch):
+    from types import SimpleNamespace
+
+    su.clear_cook_roster_cache()
+    rows = [{"task_key": "Grill_Wipe", "photo_data": '["https://img.test/a.jpg"]', "strictness": 5}]
+    ops = []
+
+    class FakeTable:
+        def __init__(self):
+            self._action = "select"
+            self._payload = None
+
+        def select(self, *a, **kw):
+            self._action = "select"
+            return self
+
+        def eq(self, *a, **kw):
+            return self
+
+        def insert(self, payload):
+            self._action = "insert"
+            self._payload = payload
+            return self
+
+        def update(self, payload):
+            self._action = "update"
+            self._payload = payload
+            return self
+
+        def execute(self):
+            ops.append((self._action, self._payload))
+            if self._action == "insert":
+                rows.append(dict(self._payload))
+            elif self._action == "update":
+                for r in rows:
+                    if r.get("task_key") == su.ROSTER_CONFIG_KEY:
+                        r.update(self._payload)
+            return SimpleNamespace(data=list(rows))
+
+    class FakeClient:
+        def table(self, name):
+            assert name == "ai_references"
+            return FakeTable()
+
+    monkeypatch.setattr(su, "_supabase", lambda: FakeClient())
+
+    # Ignores unrelated reference rows when no roster row exists yet
+    assert su.fetch_cook_roster() == []
+
+    # First save inserts the reserved row
+    saved = su.save_cook_roster("Mike\nAlex\nmike")
+    assert saved == ["Alex", "Mike"]
+    assert any(action == "insert" and p["task_key"] == su.ROSTER_CONFIG_KEY for action, p in ops)
+    assert su.fetch_cook_roster() == ["Alex", "Mike"]
+
+    # Second save updates in place instead of duplicating
+    ops.clear()
+    saved2 = su.save_cook_roster(["Jordan", "Alex"])
+    assert saved2 == ["Alex", "Jordan"]
+    assert any(action == "update" for action, _ in ops)
+    assert su.fetch_cook_roster() == ["Alex", "Jordan"]
+    su.clear_cook_roster_cache()

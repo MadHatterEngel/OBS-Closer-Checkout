@@ -148,3 +148,32 @@ def test_station_config_displays_qr_link_suffix(env):
     at = run_app()
     assert not at.exception
     assert any("?station=Grill" in c.value for c in at.caption)
+
+
+def test_manager_can_view_and_save_cook_roster(env, monkeypatch):
+    import storage_utils
+
+    saved_batches = []
+    current = ["Alex", "Mike"]
+    monkeypatch.setattr(storage_utils, "fetch_cook_roster", lambda: list(current))
+
+    def fake_save(raw):
+        cleaned = storage_utils.parse_cook_roster(raw)
+        current[:] = cleaned
+        saved_batches.append(cleaned)
+        return cleaned
+
+    monkeypatch.setattr(storage_utils, "save_cook_roster", fake_save)
+
+    at = run_app()
+    assert not at.exception
+    assert any("Manage Cook Roster (2 cooks)" in e.label for e in at.expander)
+
+    roster_box = [ta for ta in at.text_area if "Cook Names" in ta.label][0]
+    roster_box.set_value("Jordan\nAlex\nMike\nmike")
+    save_btn = [b for b in at.button if "Save Cook Roster" in b.label][0]
+    save_btn.click().run()
+
+    assert not at.exception
+    assert saved_batches == [["Alex", "Jordan", "Mike"]]
+    assert any("Manage Cook Roster (3 cooks)" in e.label for e in at.expander)

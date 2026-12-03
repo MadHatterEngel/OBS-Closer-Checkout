@@ -109,6 +109,7 @@ def test_closer_app_assigns_semantic_button_types(monkeypatch):
     components = types.ModuleType("components")
     components.bulk_uploader = lambda **kwargs: None
     components.clear_uploader_buffer = lambda key=None: None
+    components.cook_memory = lambda **kwargs: None
     monkeypatch.setitem(sys.modules, "components", components)
 
     monkeypatch.setattr(
@@ -121,6 +122,7 @@ def test_closer_app_assigns_semantic_button_types(monkeypatch):
     )
     monkeypatch.setattr(storage_utils, "fetch_reference_map", lambda keys: {})
     monkeypatch.setattr(storage_utils, "fetch_reference_urls", lambda keys: {})
+    monkeypatch.setattr(storage_utils, "fetch_cook_roster", lambda: [])
 
     # Mode 1 with staged photos: Process & Verify = primary, Switch Station = secondary,
     # Clear All Photos & remove thumbnails = tertiary
@@ -135,3 +137,9 @@ def test_closer_app_assigns_semantic_button_types(monkeypatch):
     assert not at.exception
     assert button(at, "Re-Verify").proto.type == "primary"
     assert button(at, "Flag for Manager Review").proto.type == "secondary"
+
+
+def test_photo_match_diagnosis_badge_styles_present():
+    css = _capture_css(ui_styling.apply_custom_css)
+    assert ".photo-match-badge" in css
+    assert ".photo-match-badge.missing" in css
